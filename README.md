@@ -149,12 +149,29 @@ need Fusion.
 
 ## What translates
 
-As of the mid-October 2026 survey:
+`timeline_to_solidcraft.py` (one pass over the whole design), as of the mid-October 2026 survey:
 
-- **Translated:** sketches (with constraints and dimensions), extrude, revolve, fillet, chamfer,
-  shell, draft, offset faces.
+- **Translated:** sketches, extrude, revolve, fillet, chamfer, shell, draft, offset faces.
+  Sketch constraints and dimensions only with `--constraints`, best effort and unchecked; use
+  `constrain_sketches.py` for constraints that are checked not to move geometry and that take
+  each sketch to dof 0.
 - **Not yet translated:** loft, sweep, hole, pattern, mirror, combine, thread, sheet metal,
   assemblies.
+
+`rebuild_component.py` (one component, checked against Fusion after every step) also handles:
+
+- mirror and circular pattern (of bodies or features), combine (join, cut, intersect), split
+  body, remove body, move body;
+- surface extrudes of sketch curves, used as split tools;
+- cuts that another component made into this one (assembly-context cuts), replayed when
+  Fusion's bodies changed with no feature of the component's own. A cut made by extruding
+  another component's face, not a sketch profile, is not replayed yet;
+- the bodies of a multi-body part kept apart and named as in Fusion.
+
+Still not handled there: rectangular pattern, loft, sweep, hole, thread, and placing the rebuilt
+components as an assembly (each component is built in its own space; place it with its
+occurrence transform, e.g. `component.insert_design` with a matrix). A fillet that SolidCraft's
+kernel refuses at Fusion's radius is reported as `XX`, not approximated.
 
 Designs with no modelling history (imported bodies, assemblies) have no timeline to translate;
 for those the STEP route in `migrate.py` / `build_library.py` is the correct result.
