@@ -2,7 +2,7 @@ name: ci
 on:
   pull_request:
   push:
-    branches: [master]
+    branches: [main]
 permissions:
   contents: read
 jobs:
@@ -19,6 +19,6 @@ jobs:
       - run: python -m compileall -q .
       - name: CLI entry points load
         run: |
-          for f in migrate.py build_library.py timeline_to_solidcraft.py f3d_inventory.py; do
+          for f in migrate.py build_library.py timeline_to_solidcraft.py f3d_inventory.py rebuild_component.py constrain_sketches.py; do
             python "$f" --help > /dev/null
           done
