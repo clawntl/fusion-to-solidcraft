@@ -43,10 +43,14 @@ Settings are constants at the top of each script:
 | `ExportAllDesigns` | `OUT_DIR` | Output folder (default `~/cad/fusion-export`) |
 | | `EXPORT_STEP`, `EXPORT_F3D` | Which files to write per design |
 | | `ALL_HUBS` | Walk every hub you belong to, not only the active one |
+| | `SELECT` | `"all"`, or a substring of the design name or folder; keep it the same as in `ExtractTimeline` |
+| | `PROJECT` | Walk only this project (exact name, case-insensitive); `""` walks every project |
 | `ExtractTimeline` | `OUT_DIR` | Output folder (default `~/cad/fusion-timeline`) |
 | | `SELECT` | `"all"`, a group name from `GROUPS`, `"list"` (paths in `SELECT_LIST`), or a substring of the design name or folder |
+| | `PROJECT` | Walk only this project (exact name, case-insensitive); `""` walks every project |
 | | `LIMIT` | Stop after this many designs; `0` = no limit. Use a small number for a first run |
 | | `ROLLBACK_FOR_EDGES`, `MEASURE_EACH_STEP`, `PROBE_UNMAPPED` | Roll back to read consumed inputs; record measurements after every step; record what unmapped feature types expose |
+| | `EXTRA_CAPTURE`, `BODY_STATE_EACH_STEP` | Record the inputs of mirror, pattern, split, combine, remove and move features; record every body of the feature's component after each step. Both are needed by `rebuild_component.py`. `MEASURE_EACH_STEP` is off by default: it recomputes the whole design after every step, which is very slow on large assemblies |
 
 ## Run
 
