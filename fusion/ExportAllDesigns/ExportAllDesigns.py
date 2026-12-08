@@ -22,6 +22,11 @@ OUT_DIR = os.path.expanduser("~/cad/fusion-export")
 EXPORT_STEP = True
 EXPORT_F3D = True
 ALL_HUBS = False  # True walks every hub you belong to, not just the active one
+# Only designs whose name or project/folder path contains this text (case-insensitive).
+# "all" exports the whole hub. Keep it the same as SELECT in ExtractTimeline.
+SELECT = "all"
+# Walk only this Fusion project (exact name, case-insensitive); "" walks every project.
+PROJECT = ""
 # ---------------------------------------------------------------------------
 
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -38,6 +43,18 @@ def safe(name):
     }:
         cleaned = "_" + cleaned
     return cleaned[:120] or "untitled"
+
+
+def get(obj, *names):
+    """First readable attribute of several, or None. Fusion raises on many properties."""
+    for n in names:
+        try:
+            v = getattr(obj, n)
+            if v is not None:
+                return v
+        except Exception:
+            continue
+    return None
 
 
 def measure(design):
@@ -86,15 +103,17 @@ def measure(design):
 
 def collect(folder, rel_parts, found):
     """Depth-first walk of a DataFolder, collecting every Fusion design."""
-    for i in range(folder.dataFiles.count):
-        f = folder.dataFiles.item(i)
+    files = folder.dataFiles   # read once: each access re-fetches the listing from the cloud
+    for i in range(files.count):
+        f = files.item(i)
         try:
             if f.fileExtension == "f3d":
                 found.append((f, list(rel_parts)))
         except Exception:
             pass
-    for i in range(folder.dataFolders.count):
-        sub = folder.dataFolders.item(i)
+    subs = folder.dataFolders
+    for i in range(subs.count):
+        sub = subs.item(i)
         collect(sub, rel_parts + [safe(sub.name)], found)
 
 
@@ -148,6 +167,8 @@ def run(context):
             projects = app.data.dataProjects
             for p in range(projects.count):
                 proj = projects.item(p)
+                if PROJECT and (proj.name or "").strip().lower() != PROJECT.strip().lower():
+                    continue
                 try:
                     root = proj.rootFolder
                 except Exception:
@@ -156,6 +177,15 @@ def run(context):
 
         if not designs:
             ui.messageBox("No Fusion designs found in your hub.")
+            return
+
+        found_all = len(designs)
+        key = (SELECT or "all").strip().lower()
+        if key != "all":
+            designs = [(f, p) for (f, p) in designs
+                       if key in (f.name or "").lower() or key in "/".join(p).lower()]
+        if not designs:
+            ui.messageBox('SELECT = "{}" matched none of the {} designs found.'.format(SELECT, found_all))
             return
 
         # Two designs can share a name inside one folder, and then they share an output path.

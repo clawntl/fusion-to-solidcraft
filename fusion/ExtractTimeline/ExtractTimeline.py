@@ -28,13 +28,15 @@ SKETCH_GEOMETRY = True   # curve-by-curve sketch contents (the bulk of the outpu
 
 # Bumped whenever the captured shape changes, so re-running upgrades older files in place
 # instead of skipping them -- a resumable run should not also mean a stale one.
-SCHEMA = 16
+SCHEMA = 18
 
 # A fillet consumes the edges it rounds, so they are absent from the finished body and can only
 # be read with the model rolled back to that step. That costs a recompute per such feature, so
 # it is a switch: turn it off if a hub is large and you would rather have the rest sooner.
 ROLLBACK_FOR_EDGES = True
-MEASURE_EACH_STEP = True  # record what the model measures after every step (needs rollback)
+MEASURE_EACH_STEP = False  # True recomputes the whole design after every step: very slow on big assemblies
+EXTRA_CAPTURE = True        # inputs of mirror/pattern/split/combine/remove/move features (schema 18)
+BODY_STATE_EACH_STEP = True  # every body of the feature's component after each step (rolls back per step)
 
 # Record what an unmapped feature actually exposes, rather than guessing at it and paying a whole
 # run to learn the guess was wrong. Cheap: it reads property names, not geometry.
@@ -72,6 +74,8 @@ GROUPS = {
 # Try a few designs before committing to a whole hub. Each design has to be downloaded and
 # loaded to be read, so a smoke test on five beats discovering a problem on five hundred.
 LIMIT = 0        # 0 = every design; otherwise stop after this many
+# Walk only this Fusion project (exact name, case-insensitive); "" walks every project.
+PROJECT = ""
 # ---------------------------------------------------------------------------
 
 _INVALID = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -271,6 +275,176 @@ def picks(coll, point_attr):
 
 # Set per document so a feature can be read with the model rolled back to just before it.
 _ROLLBACK = {"timeline": None}
+
+
+# ---- extra capture (schema 18): what body-level features need to be rebuilt -----------------
+# Everything here is in the feature's own component space (native entities), so a component can
+# be rebuilt as a part on its own and placed with its occurrence transform afterwards.
+
+def vec(v):
+    if v is None:
+        return None
+    try:
+        return [round(v.x, 9), round(v.y, 9), round(v.z, 9)]
+    except Exception:
+        return None
+
+
+def geom_of(obj):
+    """A plane, axis, edge or face as plain geometry: what a rebuild can point at."""
+    if obj is None:
+        return None
+    rec = {"object": type(obj).__name__}
+    try:
+        rec["name"] = obj.name
+    except Exception:
+        pass
+    g = get(obj, "geometry")
+    if g is None:
+        return rec
+    rec["geometry"] = type(g).__name__
+    for key, attr, conv in (("origin", "origin", pt), ("center", "center", pt),
+                            ("start", "startPoint", pt), ("end", "endPoint", pt),
+                            ("normal", "normal", vec), ("direction", "direction", vec),
+                            ("axis", "axis", vec), ("u_direction", "uDirection", vec),
+                            ("v_direction", "vDirection", vec)):
+        v = conv(get(g, attr))
+        if v:
+            rec[key] = v
+    r = get(g, "radius")
+    if isinstance(r, float):
+        rec["radius_mm"] = round(r * MM, 9)
+    if isinstance(obj, adsk.fusion.BRepFace) or isinstance(obj, adsk.fusion.BRepEdge):
+        q = point_on(obj, "pointOnFace" if isinstance(obj, adsk.fusion.BRepFace) else "pointOnEdge")
+        if q:
+            rec["point"] = q
+        b = get(obj, "body")
+        if b is not None:
+            rec["body"] = get(b, "name")
+    return rec
+
+
+def entity_ref(obj):
+    """An input entity (body, feature, face, edge, plane) by kind, name and where it is."""
+    kind = type(obj).__name__
+    rec = {"kind": kind}
+    nm = get(obj, "name")
+    if nm:
+        rec["name"] = nm
+    if isinstance(obj, adsk.fusion.BRepBody):
+        rec.update(body_sig(obj))
+    elif isinstance(obj, (adsk.fusion.BRepFace, adsk.fusion.BRepEdge, adsk.fusion.ConstructionPlane,
+                          adsk.fusion.ConstructionAxis)):
+        rec.update(geom_of(obj) or {})
+    elif isinstance(obj, adsk.fusion.SketchCurve):
+        g = get(obj, "worldGeometry")
+        if g is not None:
+            for key, attr in (("start", "startPoint"), ("end", "endPoint"), ("center", "center")):
+                v = pt(get(g, attr))
+                if v:
+                    rec[key] = v
+        sk = get(obj, "parentSketch")
+        if sk is not None:
+            rec["sketch"] = get(sk, "name")
+    return rec
+
+
+def refs(coll):
+    if coll is None:
+        return None
+    try:
+        return [entity_ref(x) for x in as_items(coll) if x is not None]
+    except Exception as e:
+        return [{"error": str(e)}]
+
+
+def body_sig(b):
+    rec = {"name": get(b, "name")}
+    try:
+        rec["solid"] = bool(b.isSolid)
+        p = b.physicalProperties
+        rec["volume_mm3"] = round(p.volume * 1000.0, 6)
+        rec["area_mm2"] = round(p.area * 100.0, 6)
+        rec["centroid"] = pt(p.centerOfMass)
+        bb = b.boundingBox
+        rec["bbox"] = [pt(bb.minPoint), pt(bb.maxPoint)]
+        rec["visible"] = bool(get(b, "isLightBulbOn"))
+    except Exception as e:
+        rec["sig_error"] = str(e)
+    return rec
+
+
+def component_state(comp):
+    """Every body of one component, as it stands with the marker where it is."""
+    try:
+        return [body_sig(comp.bRepBodies.item(i)) for i in range(comp.bRepBodies.count)]
+    except Exception as e:
+        return {"error": str(e)}
+
+
+def describe_extra(ent):
+    """Inputs of the body-level features the base capture leaves out."""
+    rec = {}
+    pc = get(ent, "parentComponent")
+    if pc is not None:
+        rec["component"] = get(pc, "name")
+    try:
+        if isinstance(ent, adsk.fusion.ConstructionPlane):
+            rec["plane"] = geom_of(ent)
+            d = get(ent, "definition")
+            rec["plane_definition"] = type(d).__name__ if d is not None else None
+        elif isinstance(ent, adsk.fusion.ConstructionAxis):
+            rec["axis_geometry"] = geom_of(ent)
+        elif isinstance(ent, adsk.fusion.MirrorFeature):
+            rec["inputs"] = refs(get(ent, "inputEntities"))
+            rec["mirror_plane"] = geom_of(get(ent, "mirrorPlane"))
+            rec["is_combine"] = bool(get(ent, "isCombine"))
+            rec["pattern_entity_type"] = get(ent, "patternEntityType")
+        elif isinstance(ent, (adsk.fusion.CircularPatternFeature, adsk.fusion.RectangularPatternFeature)):
+            rec["inputs"] = refs(get(ent, "inputEntities"))
+            rec["pattern_entity_type"] = get(ent, "patternEntityType")
+            if isinstance(ent, adsk.fusion.CircularPatternFeature):
+                rec["axis_geometry"] = geom_of(get(ent, "axis"))
+                rec["quantity"] = expr_of(ent, "quantity")
+                rec["total_angle"] = expr_of(ent, "totalAngle")
+            try:
+                rec["suppressed_elements"] = list(ent.suppressedElementsIds)
+            except Exception:
+                pass
+            rec["is_combine"] = bool(get(ent, "isCombine"))
+        elif isinstance(ent, adsk.fusion.SplitBodyFeature):
+            rec["split_bodies"] = refs(get(ent, "splitBodies"))
+            rec["splitting_tool"] = entity_ref(get(ent, "splittingTool")) if get(ent, "splittingTool") else None
+            rec["tool_extended"] = bool(get(ent, "isSplittingToolExtended"))
+        elif isinstance(ent, adsk.fusion.CombineFeature):
+            tb = get(ent, "targetBody")
+            rec["target_body"] = entity_ref(tb) if tb is not None else None
+            rec["tool_bodies"] = refs(get(ent, "toolBodies"))
+            rec["keep_tools"] = bool(get(ent, "isKeepToolBodies"))
+            rec["new_component"] = bool(get(ent, "isNewComponent"))
+            rec["combine_operation"] = get(ent, "operation")
+        elif isinstance(ent, adsk.fusion.RemoveFeature):
+            it = get(ent, "itemToRemove")
+            rec["removed"] = entity_ref(it) if it is not None else None
+        elif isinstance(ent, adsk.fusion.MoveFeature):
+            rec["inputs"] = refs(get(ent, "inputEntities"))
+        elif isinstance(ent, adsk.fusion.OffsetFacesFeature):
+            rec["face_refs"] = refs(get(ent, "faces"))
+        elif isinstance(ent, (adsk.fusion.RevolveFeature,)):
+            rec["axis_geometry"] = geom_of(get(ent, "axis"))
+        elif isinstance(ent, adsk.fusion.ExtrudeFeature):
+            ext = get(ent, "extentOne")
+            to = get(ext, "toEntity") if ext is not None else None
+            if to is not None:
+                rec["to_entity"] = entity_ref(to)
+                rec["to_offset"] = expr_of(ext, "offset")
+            rec["participants"] = refs(get(ent, "participantBodies"))
+        bodies = get(ent, "bodies")
+        if bodies is not None:
+            rec["result_bodies"] = [get(b, "name") for b in as_items(bodies) if b is not None]
+    except Exception as e:
+        rec["extra_error"] = "{}: {}".format(type(e).__name__, e)
+    return rec
 
 
 def measure(design):
@@ -717,9 +891,44 @@ def sketch_curves(sk):
                 else:
                     # Splines and conics: record the defining points so the shape can be
                     # rebuilt even where the tool has no identical curve type.
+                    # The exact curve first: the sketch-space NURBS (control points, degree,
+                    # knots, weights), which a rebuild can draw as-is. Then samples along it, so a
+                    # tool without an identical curve can still fit it. Point lists come back as
+                    # Python sequences on some builds and as collections on others: read both.
+                    try:
+                        g = c.geometry
+                        nurbs = g if hasattr(g, "getData") else g.asNurbsCurve
+                        ok, cps, degree, knots, rational, weights, periodic = nurbs.getData()
+                        if ok:
+                            rec["nurbs"] = {
+                                "degree": int(degree),
+                                "control_points": [[round(p.x * MM, 9), round(p.y * MM, 9)] for p in cps],
+                                "knots": [float(k) for k in knots],
+                                "rational": bool(rational),
+                                "weights": [float(w) for w in weights] if rational else None,
+                                "periodic": bool(periodic),
+                            }
+                    except Exception as e:
+                        rec["nurbs_error"] = str(e)
+                    try:
+                        ev = c.geometry.evaluator
+                        ok, t0, t1 = ev.getParameterExtents()
+                        if ok:
+                            n = 200
+                            ts = [t0 + (t1 - t0) * k / (n - 1) for k in range(n)]
+                            ok, pts = ev.getPointsAtParameters(ts)
+                            if ok:
+                                rec["samples"] = [[round(p.x * MM, 9), round(p.y * MM, 9)] for p in pts]
+                    except Exception as e:
+                        rec["samples_error"] = str(e)
                     fp = get(c, "fitPoints", "controlPoints")
                     if fp is not None:
-                        rec["points"] = [pt2(fp.item(k).geometry) for k in range(fp.count)]
+                        try:
+                            seq_pts = [fp.item(k) for k in range(fp.count)]
+                        except Exception:
+                            seq_pts = list(fp)
+                        rec["points"] = [pt2(p.geometry if hasattr(p, "geometry") else p)
+                                         for p in seq_pts]
             except Exception as e:
                 rec["read_error"] = str(e)
             out.append(rec)
@@ -1607,6 +1816,19 @@ def describe_design(design, data_file, parts):
                 m = rolled_back_to(i + 1, lambda: measure(design))
                 if m:
                     rec["state"] = m
+            if ent is not None and EXTRA_CAPTURE:
+                # Read with the marker just after this step, where the feature's inputs and
+                # results both exist, and record the bodies of its component at that point.
+                def _extra(ent=ent):
+                    x = describe_extra(ent)
+                    comp = get(ent, "parentComponent")
+                    if comp is not None and BODY_STATE_EACH_STEP:
+                        x["bodies_after"] = component_state(comp)
+                    return x
+                x = rolled_back_to(i + 1, _extra)
+                if x is None:
+                    x = describe_extra(ent)
+                rec.update(x)
 
             k = rec.get("entity", "unknown")
             unknown[k] = unknown.get(k, 0) + 1
@@ -1629,14 +1851,15 @@ def collect(folder, rel_parts, found, stats=None):
     if stats is None:
         stats = {}
     try:
-        n = folder.dataFiles.count
+        files = folder.dataFiles   # read once: each access re-fetches the listing from the cloud
+        n = files.count
     except Exception as e:
         stats.setdefault("folder_errors", []).append("{}: {}".format("/".join(rel_parts), e))
         return
     stats["folders"] = stats.get("folders", 0) + 1
     for i in range(n):
         try:
-            f = folder.dataFiles.item(i)
+            f = files.item(i)
         except Exception:
             continue
         stats["files"] = stats.get("files", 0) + 1
@@ -1650,8 +1873,9 @@ def collect(folder, rel_parts, found, stats=None):
         if ext == "f3d":
             found.append((f, list(rel_parts)))
     try:
-        for i in range(folder.dataFolders.count):
-            sub = folder.dataFolders.item(i)
+        subs = folder.dataFolders
+        for i in range(subs.count):
+            sub = subs.item(i)
             collect(sub, rel_parts + [safe(sub.name)], found, stats)
     except Exception as e:
         stats.setdefault("folder_errors", []).append("{}: {}".format("/".join(rel_parts), e))
@@ -1703,6 +1927,8 @@ def run(context):
             for p in range(pcount):
                 try:
                     proj = projects.item(p)
+                    if PROJECT and (get(proj, "name") or "").strip().lower() != PROJECT.strip().lower():
+                        continue
                     root = proj.rootFolder
                 except Exception as e:
                     stats["project_errors"].append("project {}: {}".format(p, e))

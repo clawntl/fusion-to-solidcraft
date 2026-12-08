@@ -34,6 +34,11 @@ def find_cli():
     found = shutil.which(exe) or shutil.which("solidcraft-cli")
     if found:
         return found
+    if os.name == "nt":
+        for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432")):
+            p = os.path.join(base or "", "SolidCraft", exe)
+            if base and os.path.exists(p):
+                return p
     here = os.path.dirname(os.path.abspath(__file__))
     for rel in ("../../target/release", "../../target/debug"):
         p = os.path.join(here, rel, exe)
@@ -156,6 +161,56 @@ def plane_frame(sk):
             "y_dir": [round(c, 9) for c in y_dir]}
 
 
+def ellipse_major_end(c, sk):
+    """ExtractTimeline read SketchEllipse.majorAxis (already in sketch space) as a model-space
+    vector and mapped it into the sketch again, i.e. recorded R^T * a instead of a. Undo that with
+    the sketch's own rotation R (sketch -> model, from its transform): a = R * recorded."""
+    ctr, me, maj = c["center"], c["major_end"], c.get("major_radius_mm")
+    T = sk.get("transform")
+    if not (T and len(T) == 16 and maj):
+        return me
+    rx, ry = me[0] - ctr[0], me[1] - ctr[1]
+    n = (rx * rx + ry * ry) ** 0.5
+    if n < 1e-9:
+        return me
+    rx, ry = rx / n, ry / n
+    R = [[T[0], T[1], T[2]], [T[4], T[5], T[6]], [T[8], T[9], T[10]]]
+    a = [R[i][0] * rx + R[i][1] * ry for i in range(3)]
+    m = (a[0] ** 2 + a[1] ** 2) ** 0.5
+    if m < 1e-6:
+        return me
+    return [ctr[0] + maj * a[0] / m, ctr[1] + maj * a[1] / m]
+
+
+def spline_command(c, cons):
+    """A Fusion spline as SolidCraft draws it: the exact clamped B-spline when SolidCraft can take
+    it (non-rational, or a rational quadratic), otherwise a fit through Fusion's samples."""
+    nb = c.get("nurbs")
+    if nb and not nb.get("periodic"):
+        deg, cps, kn = nb["degree"], nb["control_points"], nb["knots"]
+        clamped = (len(kn) == len(cps) + deg + 1 and 1 <= deg <= 9
+                   and len(set(kn[:deg + 1])) == 1 and len(set(kn[-deg - 1:])) == 1)
+        w = nb.get("weights") if nb.get("rational") else None
+        if w and all(abs(x - w[0]) < 1e-12 for x in w):
+            w = None   # equal weights: not really rational
+        distinct = all(((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) > 1e-18 for a, b in zip(cps, cps[1:]))
+        if clamped and distinct and 2 <= len(cps) <= 500 and (w is None or deg == 2):
+            params = {"points": cps, "degree": deg, "knots": kn, "construction": cons}
+            if w:
+                params["weights"] = w
+            return {"command": "sketch.spline.control_knots", "params": params}
+    pts = []
+    for q in c.get("samples") or []:
+        if not pts or ((q[0] - pts[-1][0]) ** 2 + (q[1] - pts[-1][1]) ** 2) > 1e-12:
+            pts.append(q)
+    if len(pts) < 2:
+        raise ValueError("spline has neither a usable NURBS nor samples")
+    closed = ((pts[0][0] - pts[-1][0]) ** 2 + (pts[0][1] - pts[-1][1]) ** 2) ** 0.5 < 1e-6
+    return {"command": "sketch.spline.fit_tolerance",
+            "params": {"points": pts[:-1] if closed else pts, "periodic": closed,
+                       "tolerance": 0.002, "construction": cons}}
+
+
 def emit_sketch(step, out, ctx):
     sk = step.get("sketch") or {}
     plane = (sk.get("plane") or {}).get("name")
@@ -168,7 +223,9 @@ def emit_sketch(step, out, ctx):
                 "sketch is on {} and carries no usable coordinate frame".format(
                     plane or "an unnamed plane"))
 
-    out.append({"command": "sketch.create", "params": {"plane": spec}})
+    ctx["sketch_seq"] = ctx.get("sketch_seq", 0) + 1
+    sc_name = "{}{} [{}]".format(ctx.get("sketch_prefix", ""), sk.get("name") or "Sketch", ctx["sketch_seq"])
+    out.append({"command": "sketch.create", "params": {"plane": spec, "name": sc_name}})
 
     curves = sk.get("curves") or []
     if not curves:
@@ -184,10 +241,29 @@ def emit_sketch(step, out, ctx):
     prefix = {"line": "l", "circle": "c", "arc": "a"}
     ids = {}  # Fusion entity token -> SolidCraft curve id
 
+    seen = {}  # geometry keys of emitted lines/arcs: Fusion keeps exact duplicates
+    # (often with start/end swapped) that its profile finder ignores, but two arcs with the
+    # same ends swapped close a full circle in SolidCraft and add a region.
     for c in curves:
         kind = c.get("type")
         cons = bool(c.get("construction"))
+        if kind in ("line", "arc") and c.get("start") and c.get("end"):
+            ends = tuple(sorted((round(c["start"][0], 6), round(c["start"][1], 6),
+                                 round(c["end"][0], 6), round(c["end"][1], 6))[i:i + 2]
+                                for i in (0, 2)))
+            key = (kind, cons, ends, tuple(round(v, 6) for v in (c.get("center") or ())))
+            if key in seen:
+                k0, c0 = seen[key]
+                if kind == "arc" and c0.get("start") != c.get("start"):
+                    # same arc ends swapped: in Fusion only one of the two bounds regions, and
+                    # which one is not recorded -- the caller may flip the kept arc to try both
+                    ctx.setdefault("arc_alts", {}).setdefault(sc_name, []).append(k0)
+                continue
+            seen[key] = (len(out), c)
         try:
+            if kind == "line" and c.get("start") and c.get("end") and (
+                    (c["start"][0] - c["end"][0]) ** 2 + (c["start"][1] - c["end"][1]) ** 2) < 1e-12:
+                raise ValueError("zero-length line")
             if kind == "line" and c.get("start") and c.get("end"):
                 out.append({"command": "sketch.line",
                             "params": {"points": [c["start"], c["end"]], "construction": cons}})
@@ -199,12 +275,20 @@ def emit_sketch(step, out, ctx):
                 out.append({"command": "sketch.arc.center_point",
                             "params": {"center": c["center"], "start": c["start"],
                                        "end": c["end"], "construction": cons}})
+            elif kind in ("fitted_spline", "fixed_spline", "control_spline", "conic") and (
+                    c.get("nurbs") or c.get("samples")):
+                out.append(spline_command(c, cons))
             elif kind in ("fitted_spline", "fixed_spline", "control_spline") and c.get("points"):
                 pts = [p for p in c["points"] if p]
                 if len(pts) < 2:
                     raise ValueError("too few points")
                 out.append({"command": "sketch.spline.fit_point",
                             "params": {"points": pts, "construction": cons}})
+            elif kind == "ellipse" and c.get("center") and c.get("major_end") and c.get("minor_radius_mm"):
+                out.append({"command": "sketch.ellipse",
+                             "params": {"center": c["center"], "major": ellipse_major_end(c, sk),
+                                        "minor_radius": c["minor_radius_mm"], "axes": False,
+                                        "construction": cons}})
             elif kind == "ellipse" and c.get("center"):
                 raise ValueError("ellipse needs major/minor axes that were not captured")
             else:
@@ -223,7 +307,19 @@ def emit_sketch(step, out, ctx):
         raise Skip("no curve in this sketch could be translated ({})".format(
             ", ".join("{}x{}".format(v, k) for k, v in unsupported.items()) or "empty"))
 
+    # Snap coordinates to 1e-6 mm: Fusion keeps ends of curves that should meet a few
+    # nanometres apart, which SolidCraft's booleans can trip over.
+    for c in (out if ctx.get("snap") else ()):
+        if c["command"].startswith("sketch.") and c["command"] not in ("sketch.create",):
+            pp = c["params"]
+            for k in ("points", "center", "start", "end", "major"):
+                v = pp.get(k)
+                if isinstance(v, list) and v and isinstance(v[0], (int, float)):
+                    pp[k] = [round(x, 6) for x in v]
+                elif isinstance(v, list) and v and isinstance(v[0], list) and c["command"] == "sketch.line":
+                    pp[k] = [[round(x, 6) for x in q] for q in v]
     ctx["sketches"].add(sk.get("name"))
+    ctx.setdefault("sketch_names", {})[sk.get("name")] = sc_name
     ctx.setdefault("frames", {})[sk.get("name")] = (
         spec if isinstance(spec, dict) else PLANE_FRAMES.get(spec))
 
@@ -311,8 +407,12 @@ def profiles_param(step, ctx):
     if missing:
         raise Skip("needs sketch {}, which was not translated".format(
             ", ".join(sorted(missing))))
-    pts = [{"point": p["point"]} for p in profs if p.get("point")]
-    return pts or "all"
+    picks = []
+    for p in profs:
+        picks.append({"_fusion": {"sketch": ctx.get("sketch_names", {}).get(p.get("sketch")),
+                                  "area": p.get("area_mm2"), "centroid": p.get("centroid_model"),
+                                  "point": p.get("point")}})
+    return picks or "all"
 
 
 def emit_extrude(step, out, ctx):
@@ -332,6 +432,9 @@ def emit_extrude(step, out, ctx):
         if off and not str(off).startswith("0"):
             params["to_offset"] = off
     params.update({"profiles": profiles_param(step, ctx), "operation": op_of(step)})
+    _sk = {(x.get("_fusion") or {}).get("sketch") for x in params["profiles"]} if isinstance(params["profiles"], list) else set()
+    if len(_sk) == 1 and None not in _sk:
+        params["sketch"] = _sk.pop()
     t = expr(step.get("taper"))
     if t and not str(t).startswith("0"):
         params["taper"] = t
@@ -470,6 +573,9 @@ def emit_revolve(step, out, ctx):
                 name, prof.get("sketch")))
     params = {"axis": name, "angle": expr(step.get("angle"), "360 deg"),
               "profiles": profiles_param(step, ctx), "operation": op_of(step)}
+    _sk = {(x.get("_fusion") or {}).get("sketch") for x in params["profiles"]} if isinstance(params["profiles"], list) else set()
+    if len(_sk) == 1 and None not in _sk:
+        params["sketch"] = _sk.pop()
     a2 = expr(step.get("angle2"))
     if a2:
         params["angle2"] = a2
@@ -501,6 +607,17 @@ HANDLERS = {
     "RevolveFeature": emit_revolve,
     "OffsetFacesFeature": emit_offset_faces,
 }
+
+
+def plain_profiles(cmds):
+    """Profile picks carry Fusion's area and centroid (`_fusion`) so that rebuild_component.py can
+    match them against the regions SolidCraft finds. A plain translation has no such step: pick
+    each profile by the point Fusion recorded inside it."""
+    for c in cmds:
+        prof = c.get("params", {}).get("profiles")
+        if isinstance(prof, list) and prof and isinstance(prof[0], dict) and "_fusion" in prof[0]:
+            pts = [{"point": q["_fusion"]["point"]} for q in prof if q["_fusion"].get("point")]
+            c["params"]["profiles"] = pts or "all"
 
 
 def translate(doc, with_constraints=False):
@@ -575,6 +692,7 @@ def translate(doc, with_constraints=False):
             rec.update(status="error", reason="{}: {}".format(type(e).__name__, e))
         steps.append(rec)
 
+    plain_profiles(cmds)
     done = sum(1 for s in steps if s["status"] == "translated")
     report = {
         "design": doc.get("name"),

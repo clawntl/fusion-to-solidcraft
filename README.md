@@ -72,6 +72,52 @@ Then, outside Fusion:
 
 Each script prints `--help`.
 
+## Rebuild one component, checked step by step
+
+`timeline_to_solidcraft.py` translates a whole design in one pass. For multi-body parts and
+assemblies, where Fusion does not record every feature input, two further scripts work on one
+component at a time. They need a timeline extracted with `EXTRA_CAPTURE` and
+`BODY_STATE_EACH_STEP` on (schema 18), which records the inputs of mirror, pattern, split,
+combine, remove and move features and every body of the component after each step.
+
+| Script | Reads | Produces |
+|---|---|---|
+| `rebuild_component.py` | a timeline and a component name | a SolidCraft command script for that component, built in its own space, and with `--report` a per-step report |
+| `constrain_sketches.py` | the timeline, the component and a finished script | the same script with Fusion's sketch constraints and dimensions applied (keeping their parameter expressions), each sketch then taken to dof 0 with AutoConstrain |
+
+`rebuild_component.py` runs the partial script after every feature and matches SolidCraft's
+bodies to the bodies Fusion had after the same step (volume, centre of mass and bounding box),
+renaming them to Fusion's names so that later steps can refer to them. Where an input was not
+recorded, or the recorded one does not reproduce Fusion's result, it tries candidates in turn and
+keeps the one that does. Among them:
+
+- **Mirror, pattern and split:** construction planes, origin planes and planes through the
+  bodies' bounding boxes; for a split, faces of other bodies and sketch curves, and chained
+  splits when one Fusion split cut several bodies.
+- **Extrude:** both sides, Fusion's per-side symmetric convention, `extend_to_face`, a distance
+  read from Fusion's bounding box when the "to" entity was not captured, a new body combined
+  afterwards, and an extrude of the body's own face when a join fails in the boolean.
+- **Fillet and chamfer:** one body at a time, then edge by edge, keeping what the kernel accepts.
+- **Cuts from other components:** Fusion records a cut that reaches into another component only
+  in the component that made it. When a component's bodies change with no feature of its own,
+  the other components' cuts since its last step are replayed onto it, and the ones that bring
+  it to Fusion's volume are kept.
+- **Duplicate sketch curves:** removed. Where Fusion has the same arc twice with its ends
+  swapped, both directions are tried until the profiles match.
+
+Each step is printed as `ok`, `~~` (built, but off Fusion's numbers: the deviation is shown) or
+`XX` (not built, with the reason). A component is finished only when every step is `ok`.
+
+`constrain_sketches.py` checks every sketch point before and after: a relation that would move
+geometry, or that SolidCraft refuses, is left out and listed in `<out>.cons.json`. Changing a
+parameter that a Fusion dimension used then drives the SolidCraft sketch.
+
+```
+python rebuild_component.py Design.timeline.json "Part" part.json --report part.report.json
+python constrain_sketches.py Design.timeline.json "Part" part.json part_constrained.json
+solidcraft-cli run part_constrained.json --save Part.sc
+```
+
 ## Verification
 
 A rebuild is checked against Fusion's numbers, not against "it built":
