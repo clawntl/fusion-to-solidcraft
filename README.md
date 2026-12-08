@@ -18,7 +18,8 @@ the translator's coverage to move between commits.
   runs inside Fusion.
 - Your own designs.
 - Python 3.9+ for the scripts that run outside Fusion.
-- `solidcraft-cli` for translation and verification: on `PATH`, or named by `$SOLIDCRAFT_CLI`.
+- `solidcraft-cli` for translation and verification: on `PATH`, named by `$SOLIDCRAFT_CLI`, or
+  (Windows) in SolidCraft's install folder under `Program Files`.
 - Optional, for `f3d_inventory.py`: `pip install zstandard`.
 
 The scripts use only Fusion's public Python scripting API. They do not read, parse or
@@ -43,7 +44,7 @@ Settings are constants at the top of each script:
 | `ExportAllDesigns` | `OUT_DIR` | Output folder (default `~/cad/fusion-export`) |
 | | `EXPORT_STEP`, `EXPORT_F3D` | Which files to write per design |
 | | `ALL_HUBS` | Walk every hub you belong to, not only the active one |
-| | `SELECT` | `"all"`, or a substring of the design name or folder; keep it the same as in `ExtractTimeline` |
+| | `SELECT` | `"all"`, or a case-insensitive substring of the design name or its project/folder path; keep it the same as in `ExtractTimeline` |
 | | `PROJECT` | Walk only this project (exact name, case-insensitive); `""` walks every project |
 | `ExtractTimeline` | `OUT_DIR` | Output folder (default `~/cad/fusion-timeline`) |
 | | `SELECT` | `"all"`, a group name from `GROUPS`, `"list"` (paths in `SELECT_LIST`), or a substring of the design name or folder |
@@ -60,7 +61,9 @@ Settings are constants at the top of each script:
    exported. Resumable: designs already exported are skipped.
 2. **ExtractTimeline** (in Fusion). Writes one `<Design>.timeline.json` per design: user
    parameters with their expressions, sketch curves, constraints and dimensions, and each feature
-   with its inputs. Resumable: designs already at the current `SCHEMA` are skipped.
+   with its inputs. With `BODY_STATE_EACH_STEP` (on by default) it also rolls the timeline to every
+   feature and records each body of that feature's component, which makes a run much slower on
+   large assemblies. Resumable: designs already at the current `SCHEMA` are skipped.
 
 Both scripts are meant to be started and left alone. A large hub takes a long time, and Fusion's
 window can stay unresponsive for minutes while designs are enumerated.
@@ -87,7 +90,7 @@ combine, remove and move features and every body of the component after each ste
 | Script | Reads | Produces |
 |---|---|---|
 | `rebuild_component.py` | a timeline and a component name | a SolidCraft command script for that component, built in its own space, and with `--report` a per-step report |
-| `constrain_sketches.py` | the timeline, the component and a finished script | the same script with Fusion's sketch constraints and dimensions applied (keeping their parameter expressions), each sketch then taken to dof 0 with AutoConstrain |
+| `constrain_sketches.py` | the timeline, the component and a script from `rebuild_component.py` (sketches are found by the names it gives them) | the same script with Fusion's sketch constraints and dimensions applied (keeping their parameter expressions), each sketch then taken to dof 0 with AutoConstrain |
 
 `rebuild_component.py` runs the partial script after every feature and matches SolidCraft's
 bodies to the bodies Fusion had after the same step (volume, centre of mass and bounding box),
@@ -109,8 +112,11 @@ keeps the one that does. Among them:
 - **Duplicate sketch curves:** removed. Where Fusion has the same arc twice with its ends
   swapped, both directions are tried until the profiles match.
 
-Each step is printed as `ok`, `~~` (built, but off Fusion's numbers: the deviation is shown) or
-`XX` (not built, with the reason). A component is finished only when every step is `ok`.
+Each step is printed as `ok`, `~~` (built, but off Fusion's numbers: the deviation is shown),
+`XX` (not built, with the reason) or `!!` (not translatable, with the reason). A component is
+finished only when every step is `ok`. Every candidate is a full run of the script so far, so a
+long timeline, or a step that falls through many candidates, takes minutes to hours; run several
+components in parallel only if memory allows.
 
 `constrain_sketches.py` checks every sketch point before and after: a relation that would move
 geometry, or that SolidCraft refuses, is left out and listed in `<out>.cons.json`. Changing a
@@ -119,7 +125,7 @@ parameter that a Fusion dimension used then drives the SolidCraft sketch.
 ```
 python rebuild_component.py Design.timeline.json "Part" part.json --report part.report.json
 python constrain_sketches.py Design.timeline.json "Part" part.json part_constrained.json
-solidcraft-cli run part_constrained.json --save Part.sc
+solidcraft-cli run part_constrained.json --save Part.solidcraft
 ```
 
 ## Verification
@@ -129,8 +135,10 @@ A rebuild is checked against Fusion's numbers, not against "it built":
 - **Whole design:** the rebuilt volume is compared with the volume Fusion reported at export.
   The tolerance (1e-3 relative) was set from a control part: curved-face volumes are measured from
   a tessellation, so a plain cylinder reads about 1e-4 under its analytic value.
-- **Per step:** with `MEASURE_EACH_STEP` on, `ExtractTimeline` rolls the timeline marker to each step
-  and records volume, area, body count and bounding box there. A rebuild is replayed one step at a
+- **Per step:** with `MEASURE_EACH_STEP` on (off by default), `ExtractTimeline` rolls the
+  timeline marker to each step and records volume, area, body count and bounding box for the
+  whole design there; with `BODY_STATE_EACH_STEP` it records each body of the feature's own
+  component, which is what `rebuild_component.py` compares against. A rebuild is replayed one step at a
   time and compared at each one, so a difference is attributed to the step that introduced it.
   Compare what each step adds, not only the running total, and compare the bounding box as well
   as the volume: a feature built at the wrong height keeps the volume and moves the box.
@@ -180,7 +188,7 @@ SolidCraft changes.
 
 ## Design data stays out of this repository
 
-`.gitignore` excludes geometry (`*.f3d`, `*.step`, `*.stl`, …), every JSON/HTML/CSV output of the
+`.gitignore` excludes geometry (`*.f3d`, `*.step`, `*.stl`, SolidCraft's `*.solidcraft` and `*.sc`, …), every JSON/HTML/CSV output of the
 pipeline, renders, and the default output folders. Keep it that way in forks: an extracted timeline
 contains the full design.
 

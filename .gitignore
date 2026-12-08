@@ -22,6 +22,8 @@
 *.3dm
 *.gcode
 *.solidcraft
+*.sc
+.~*.lock
 *.smb
 
 # Pipeline output: extracted timelines, translated scripts, manifests, reports,
