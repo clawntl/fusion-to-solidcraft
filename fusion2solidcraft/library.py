@@ -3,41 +3,42 @@
 """Assemble the migrated library: every design as a .solidcraft file, best route available.
 
 Three tools come before this one -- ExtractTimeline and ExportAllDesigns inside Fusion, and
-timeline_to_solidcraft.py here -- and each answers part of the question. This one answers the
+f2s translate here -- and each answers part of the question. This one answers the
 whole of it: for each design, produce the best SolidCraft file obtainable, and say which route it
 took and why.
 
 Routes, in order of preference:
 
-  parametric  the timeline rebuilt and built cleanly -- sketches, parameters and features intact,
+  parametric  the timeline rebuilt AND matches the original: volume as Fusion measured it and
+              bounding box as the STEP export has it. Sketches, parameters and features intact,
               so changing a dimension still rebuilds the part
-  geometry    no usable timeline, or the rebuild failed; the STEP export is imported instead,
-              which is exact but frozen
+  geometry    no usable timeline, or the rebuild failed or did not match; the STEP export is
+              imported instead, which is exact but frozen
+  unverified  the rebuild built, but there is no Fusion measurement or STEP to check it against
+  mismatch    the rebuild does not match and there is no STEP to fall back on
   none        neither was available
 
 A design with no timeline in Fusion is not a failure of this tool: in a typical hub many designs
 are imported bodies or assemblies that never had modelling history, and for those the STEP route is
 the correct answer rather than a consolation.
 
-    python build_library.py                 build into ~/cad/solidcraft-library
-    python build_library.py --only Bracket  just the ones matching
+    f2s library                 build into ~/cad/solidcraft-library
+    f2s library --only Bracket  just the ones matching
 """
 
 import argparse
 import concurrent.futures
 import json
 import os
-import shutil
 import subprocess
 import sys
 
+from .solidcraft import find_cli
+from .translate import REBUILD_TOL, fusion_volumes
+
 HOME = os.path.expanduser("~")
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    from timeline_to_solidcraft import find_cli
-except ImportError:
-    def find_cli():
-        return os.environ.get("SOLIDCRAFT_CLI", "solidcraft-cli")
+
+BOX_TOL = 0.1  # mm; boxes of curved faces can differ a little between two builds of one shape
 
 
 def run_cli(cli, args, timeout=600):
@@ -92,7 +93,46 @@ def original_shape(timeline_json):
     return "sketches"
 
 
-def build_one(cli, rel, script, step, out_root, timeline_json=None):
+def bounds(measured):
+    """The box round every body, as (min, max), or None."""
+    boxes = [b["bbox"] for b in measured.get("bodies") or [] if b.get("bbox")]
+    if not boxes:
+        return None
+    return ([min(b["min"][i] for b in boxes) for i in range(3)],
+            [max(b["max"][i] for b in boxes) for i in range(3)])
+
+
+def check_rebuild(rebuilt, reference, want_volume):
+    """Compare a rebuild with the original. Returns (verdict, why).
+
+    `reference` is the measured STEP export (or None), `want_volume` Fusion's own figure (or
+    None). Verdict: "match", "mismatch", or "unverified" when there is nothing to compare with.
+    """
+    want = want_volume or ((reference or {}).get("total") or {}).get("volume_mm3")
+    if not want:
+        return "unverified", "nothing to compare with"
+    got = (rebuilt.get("total") or {}).get("volume_mm3") or 0.0
+    drift = abs(got - want) / want
+    if drift > REBUILD_TOL:
+        return "mismatch", "volume %.3f mm3 against %.3f (%.2f%% off)" % (got, want, 100 * drift)
+    a, b = bounds(rebuilt), bounds(reference or {})
+    if a and b:
+        off = max(abs(a[k][i] - b[k][i]) for k in (0, 1) for i in range(3))
+        if off > BOX_TOL:
+            return "mismatch", "bounding box off by %.3f mm" % off
+    return "match", ""
+
+
+def untranslated_steps(script):
+    """How many timeline steps the translator left out, from the coverage file beside a script."""
+    try:
+        with open(os.path.splitext(script)[0] + ".coverage.json", encoding="utf-8") as fh:
+            return sum(1 for s in json.load(fh)["steps"] if s["status"] != "translated")
+    except (OSError, ValueError, KeyError):
+        return 0
+
+
+def build_one(cli, rel, script, step, out_root, timeline_json=None, want_volume=None):
     """Produce the best .solidcraft for one design."""
     rec = {"design": rel, "route": "none", "notes": []}
     dest = os.path.join(out_root, rel + ".solidcraft")
@@ -102,7 +142,7 @@ def build_one(cli, rel, script, step, out_root, timeline_json=None):
     if script and os.path.exists(script):
         code, out, err = run_cli(
             cli, ["run", os.path.abspath(script), "--quiet", "--save", os.path.abspath(dest)])
-        if os.path.exists(dest):
+        if code == 0 and os.path.exists(dest):
             d, merr = measure(cli, dest)
             if d is not None:
                 bodies = d.get("body_count") or 0
@@ -110,11 +150,31 @@ def build_one(cli, rel, script, step, out_root, timeline_json=None):
                            volume_mm3=(d.get("total") or {}).get("volume_mm3"),
                            steps=len(d.get("timeline") or []))
                 if bodies:
-                    rec["route"] = "parametric"
-                    return rec, dest
+                    ref = None
+                    if step and os.path.exists(step):
+                        ref, _err = measure(cli, step)
+                        if ref and not ref.get("body_count"):
+                            ref = None
+                    verdict, why = check_rebuild(d, ref, want_volume)
+                    if verdict != "mismatch" or ref is None:
+                        rec["route"] = "parametric" if verdict == "match" else verdict
+                        if why:
+                            rec["notes"].append(why)
+                        left_out = untranslated_steps(script)
+                        if left_out:
+                            rec["notes"].append("%d timeline steps not translated" % left_out)
+                        return rec, dest
+                    # It built, but it is not the part. An exact frozen solid beats that.
+                    rec["notes"].append("timeline rebuild does not match: " + why)
                 # No solid. Whether that is right depends on what Fusion had.
-                orig = original_shape(timeline_json) if timeline_json else None
-                if orig in ("solid", "assembly") and step and os.path.exists(step):
+                orig = original_shape(timeline_json) if timeline_json and not bodies else None
+                if bodies:
+                    pass  # the mismatch above: go to the geometry route
+                elif want_volume and step and os.path.exists(step):
+                    # Fusion has a solid here (often a design with no history), so an empty
+                    # rebuild is not "sketch-only".
+                    rec["notes"].append("timeline rebuilt empty, using the exported geometry")
+                elif orig in ("solid", "assembly") and step and os.path.exists(step):
                     # The rebuild came out empty but real geometry was exported for this
                     # design. A frozen solid beats an empty file that merely loads, so fall
                     # through to the geometry route rather than keeping the shell.
@@ -144,7 +204,8 @@ def build_one(cli, rel, script, step, out_root, timeline_json=None):
                 os.remove(dest)
             except OSError:
                 pass
-            rec["notes"].append("rebuilt file unreadable: %s" % merr)
+            if d is None:
+                rec["notes"].append("rebuilt file unreadable: %s" % merr)
         else:
             first = (err or out).strip().splitlines()
             rec["notes"].append("timeline build failed: %s" % (first[-1][:150] if first else "?"))
@@ -154,7 +215,7 @@ def build_one(cli, rel, script, step, out_root, timeline_json=None):
         code, out, err = run_cli(
             cli, ["run", "--in", os.path.abspath(step), "--quiet", "--save",
                   os.path.abspath(dest)])
-        if os.path.exists(dest):
+        if code == 0 and os.path.exists(dest):
             d, merr = measure(cli, dest)
             if d and d.get("body_count"):
                 rec.update(route="geometry", bodies=d["body_count"],
@@ -167,6 +228,8 @@ def build_one(cli, rel, script, step, out_root, timeline_json=None):
     else:
         rec["notes"].append("no STEP export to fall back on -- run ExportAllDesigns in Fusion")
 
+    if os.path.exists(dest):
+        rec["notes"].append("an older file is still there; it was not written by this run")
     return rec, None
 
 
@@ -187,6 +250,7 @@ def main():
 
     # Every design we know about, from either source.
     designs = {}
+    volumes = fusion_volumes(args.export)
     for root, _d, files in os.walk(args.timelines):
         for f in files:
             if f.endswith(".timeline.json"):
@@ -216,27 +280,30 @@ def main():
             script = os.path.join(args.scripts, rel + ".json")
             tl = os.path.join(args.timelines, rel + ".timeline.json")
             futs[pool.submit(build_one, cli, rel, script, src.get("step"),
-                             args.out, tl)] = rel
+                             args.out, tl, volumes.get(rel.lower()))] = rel
         for fut in concurrent.futures.as_completed(futs):
             rec, _dest = fut.result()
             results.append(rec)
             mark = {"parametric": "timeline", "partial": "PARTIAL ", "sketches": "sketches",
                     "assembly": "assembly", "geometry": "geometry",
+                    "unverified": "UNCHECKED", "mismatch": "MISMATCH",
                     "none": "  --    "}[rec["route"]]
             print("  %-10s %-54s %s" % (mark, rec["design"][:54],
                                         "; ".join(rec["notes"])[:50]
-                                        if rec["route"] in ("none", "partial") else ""))
+                                        if rec["route"] in ("none", "partial", "mismatch") else ""))
 
     results.sort(key=lambda r: r["design"])
     with open(os.path.join(args.out, "library.json"), "w", encoding="utf-8") as fh:
         json.dump({"count": len(results), "designs": results}, fh, indent=2)
 
     n = {"parametric": 0, "partial": 0, "sketches": 0, "assembly": 0,
-         "geometry": 0, "none": 0}
+         "geometry": 0, "unverified": 0, "mismatch": 0, "none": 0}
     for r in results:
         n[r["route"]] += 1
     print("\n%d designs" % len(results))
-    print("  %3d solid, with timeline intact (editable)" % n["parametric"])
+    print("  %3d solid, with timeline intact (editable) and matching the original" % n["parametric"])
+    print("  %3d rebuilt but UNCHECKED: no Fusion measurement or STEP" % n["unverified"])
+    print("  %3d MISMATCH: rebuild differs and there is no STEP to use instead" % n["mismatch"])
     print("  %3d sketch-only designs, fully migrated" % n["sketches"])
     print("  %3d assemblies, rebuilt EMPTY (occurrences not translated)" % n["assembly"])
     print("  %3d PARTIAL: sketches rebuilt, solid features missing" % n["partial"])
@@ -246,7 +313,7 @@ def main():
         print("\nNo STEP exports found. Running ExportAllDesigns in Fusion would give the"
               "\ngeometry route to every design that has no usable timeline.")
     print("\nlibrary: %s" % args.out)
-    return 1 if (n["none"] or n["partial"] or n["assembly"]) else 0
+    return 1 if (n["none"] or n["partial"] or n["assembly"] or n["mismatch"]) else 0
 
 
 if __name__ == "__main__":

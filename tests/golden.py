@@ -10,7 +10,7 @@ Includes negative controls: a feature type with no mapping, and a suppressed fea
 that silently "handles" those would be worse than one that admits the gap, so the suite fails if
 they come back translated.
 
-    python run_golden.py
+    uv run python tests/golden.py
 """
 
 import json
@@ -18,11 +18,13 @@ import math
 import os
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TRANSLATOR = os.path.join(os.path.dirname(HERE), "timeline_to_solidcraft.py")
 sys.path.insert(0, os.path.dirname(HERE))
-from timeline_to_solidcraft import find_cli  # noqa: E402
+from fusion2solidcraft.library import build_one, check_rebuild  # noqa: E402
+from fusion2solidcraft.scorecard import compare, score  # noqa: E402
+from fusion2solidcraft.solidcraft import find_cli  # noqa: E402
 
 CLI = find_cli()
 
@@ -127,6 +129,104 @@ def case_negative_controls():
 
 
 
+def case_ring_profile():
+    """A ring and the disc inside it share a centre: only area can tell them apart."""
+    R, r, T = 10.0, 4.0, 5.0
+    sk = sketch_rect(1, 1)
+    sk["curves"] = [{"type": "circle", "construction": False, "center": [0.0, 0.0],
+                     "radius_mm": v} for v in (R, r)]
+    area = math.pi * (R * R - r * r)
+    doc = design("RingProfile", [], [
+        {"index": 0, "name": "Sketch1", "entity": "Sketch", "suppressed": False, "sketch": sk},
+        {"index": 1, "name": "Extrude1", "entity": "ExtrudeFeature", "suppressed": False,
+         "distance": {"expression": "5 mm", "value_mm": T}, "operation": "3",
+         "profiles": [{"sketch": "Sketch1", "point": [0.0, 0.0],
+                       "centroid_model": [0.0, 0.0, 0.0], "area_mm2": area}]}])
+    return doc, area * T, 2
+
+
+def through_all_case(name, cut_plane_z, face_z):
+    """A 40 x 30 x 10 plate with a Through All hole, cut from below or from above."""
+    W, H, T, r = 40.0, 30.0, 10.0, 5.0
+    hole = sketch_rect(1, 1, "Sketch2")
+    hole["plane"] = {"name": "Face", "kind": "BRepFace"}
+    hole["transform"] = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, cut_plane_z / 10.0, 0, 0, 0, 1]
+    hole["curves"] = [{"type": "circle", "construction": False,
+                       "center": [W / 2, H / 2], "radius_mm": r}]
+    area = math.pi * r * r
+    doc = design(name, [], [
+        {"index": 0, "name": "Sketch1", "entity": "Sketch", "suppressed": False,
+         "sketch": sketch_rect(W, H)},
+        {"index": 1, "name": "Extrude1", "entity": "ExtrudeFeature", "suppressed": False,
+         "distance": {"expression": "10 mm", "value_mm": T}, "operation": "3",
+         "profiles": [{"sketch": "Sketch1", "centroid_model": [W / 2, H / 2, 0.0],
+                       "area_mm2": W * H}]},
+        {"index": 2, "name": "Sketch2", "entity": "Sketch", "suppressed": False, "sketch": hole},
+        {"index": 3, "name": "Extrude2", "entity": "ExtrudeFeature", "suppressed": False,
+         "extent_definition": "ThroughAllExtentDefinition", "extent_type": "0",
+         "operation": "1", "face_points": [[W / 2 + r, H / 2, face_z]],
+         "profiles": [{"sketch": "Sketch2", "centroid_model": [W / 2, H / 2, 0.0],
+                       "area_mm2": area}]}])
+    return doc, W * H * T - area * T, 4
+
+
+def case_through_all_up():
+    return through_all_case("ThroughAllUp", 0.0, 5.0)
+
+
+def case_through_all_down():
+    return through_all_case("ThroughAllDown", 10.0, 5.0)
+
+
+def library_gate_check(failures):
+    """The library must not call a rebuild editable when it differs from the original."""
+    print("\nlibrary match check")
+
+    def shape(volume, top):
+        return {"total": {"volume_mm3": volume},
+                "bodies": [{"bbox": {"min": [0, 0, 0], "max": [10, 10, top]}}]}
+
+    cases = [("same shape", shape(1000, 10), shape(1000, 10), 1000, "match"),
+             ("wrong volume", shape(900, 10), shape(1000, 10), 1000, "mismatch"),
+             ("right volume, wrong box", shape(1000, 12), shape(1000, 10), 1000, "mismatch"),
+             ("no reference", shape(1000, 10), None, None, "unverified")]
+    for label, got, ref, want, verdict in cases:
+        have = check_rebuild(got, ref, want)[0]
+        print("  {:<28} {:<11} {}".format(label, have, "pass" if have == verdict else "FAIL"))
+        if have != verdict:
+            failures.append(("LibraryGate", "{}: {} not {}".format(label, have, verdict)))
+
+
+def stale_file_check(failures):
+    """A failed build must not pass off a file left over from an earlier run as its own."""
+    with tempfile.TemporaryDirectory() as work:
+        script = os.path.join(work, "bad.json")
+        with open(script, "w", encoding="utf-8") as fh:
+            json.dump({"commands": [{"command": "no.such.command", "params": {}}]}, fh)
+        with open(os.path.join(work, "Old.solidcraft"), "w", encoding="utf-8") as fh:
+            fh.write("left over")
+        route = build_one(CLI, "Old", script, None, work)[0]["route"]
+    print("  {:<28} {:<11} {}".format("leftover file", route, "pass" if route == "none" else "FAIL"))
+    if route != "none":
+        failures.append(("LibraryGate", "leftover file reported as " + route))
+
+
+def scorecard_check(failures):
+    """A design that stops matching must show up as lost."""
+    def rec(design, route, volume):
+        return {"design": design, "route": route, "volume_mm3": volume}
+
+    volumes = {"a": 100.0, "b": 100.0}
+    before = score([rec("A", "parametric", 100.0), rec("B", "geometry", 100.0)], volumes)
+    after = score([rec("A", "geometry", 100.0), rec("B", "parametric", 90.0)], volumes)
+    got = compare(before, after)
+    want = {"editable": (["B"], ["A"]), "exact": ([], ["B"])}
+    print("  {:<28} {:<11} {}".format("scorecard gained and lost", "",
+                                      "pass" if got == want else "FAIL"))
+    if got != want:
+        failures.append(("Scorecard", "got {}".format(got)))
+
+
 def case_constrained_sketch():
     """Re-applying Fusion's constraints must not change the solid, or over-constrain it."""
     W, H, T = 45.0, 25.0, 10.0
@@ -153,7 +253,8 @@ def case_constrained_sketch():
 
 CASES = [case_rounded_plate, case_chamfered_block, case_shelled_box,
          case_parametric_rebuild, case_negative_controls,
-         case_constrained_sketch]
+         case_constrained_sketch, case_ring_profile, case_through_all_up,
+         case_through_all_down]
 
 
 def run(cmd):
@@ -186,7 +287,7 @@ def main():
         with open(tj, "w", encoding="utf-8") as fh:
             json.dump(doc, fh, indent=2)
 
-        argv = [sys.executable, TRANSLATOR, tj, "-o", sj]
+        argv = [sys.executable, "-m", "fusion2solidcraft", "translate", tj, "-o", sj]
         if name == "ConstrainedSketch":
             argv.append("--constraints")
         p = run(argv)
@@ -239,6 +340,10 @@ def main():
             want, got, "pass" if ok else "FAIL"))
         if not ok:
             failures.append(("ParametricPlate", "rebuild gave {} not {}".format(got, want)))
+
+    library_gate_check(failures)
+    stale_file_check(failures)
+    scorecard_check(failures)
 
     print("\n" + "=" * 78)
     if failures:

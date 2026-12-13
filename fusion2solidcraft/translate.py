@@ -6,52 +6,27 @@ This is the part that makes a migrated part *editable* rather than a frozen soli
 gives you geometry; this gives you the recipe -- parameters, sketches, and features that still
 rebuild when you change a dimension.
 
-    python timeline_to_solidcraft.py part.timeline.json -o part.json
-    python timeline_to_solidcraft.py ~/cad/fusion-timeline --all      translate a whole tree
-    python timeline_to_solidcraft.py part.timeline.json --verify      build it and report measures
+    f2s translate part.timeline.json -o part.json
+    f2s translate ~/cad/fusion-timeline --all      translate a whole tree
+    f2s translate part.timeline.json --verify      build it and report measures
 
 Every step is either translated or recorded as untranslated with a reason. Nothing is dropped
 quietly: a half-migrated part that claims to be whole is worse than one that admits the gap.
 """
 
 import argparse
+import copy
 import json
+import math
 import re
 import os
-import shutil
 import subprocess
 import sys
+import tempfile
+
+from .solidcraft import DEFAULT_CLI
 
 HOME = os.path.expanduser("~")
-
-
-def find_cli():
-    """Locate solidcraft-cli: $SOLIDCRAFT_CLI, PATH, a local cargo build, then a portable unzip."""
-    env = os.environ.get("SOLIDCRAFT_CLI")
-    if env and os.path.exists(env):
-        return env
-    exe = "solidcraft-cli.exe" if os.name == "nt" else "solidcraft-cli"
-    found = shutil.which(exe) or shutil.which("solidcraft-cli")
-    if found:
-        return found
-    if os.name == "nt":
-        for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramW6432")):
-            p = os.path.join(base or "", "SolidCraft", exe)
-            if base and os.path.exists(p):
-                return p
-    here = os.path.dirname(os.path.abspath(__file__))
-    for rel in ("../../target/release", "../../target/debug"):
-        p = os.path.join(here, rel, exe)
-        if os.path.exists(p):
-            return os.path.abspath(p)
-    import glob
-    for p in sorted(glob.glob(os.path.join(
-            os.path.expanduser("~"), "tools", "solidcraft", "*", exe)), reverse=True):
-        return p
-    return exe  # let the OS report it, with a name the user recognises
-
-
-DEFAULT_CLI = find_cli()
 
 
 # Fusion's FeatureOperations enum arrives as a number; these are its documented values.
@@ -70,7 +45,7 @@ ORIGIN_PLANES = {"XY", "XZ", "YZ"}
 # The origin planes expressed as frames, so a sketch's plane can be reasoned about uniformly.
 PLANE_FRAMES = {
     "XY": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]},
-    "XZ": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]},
+    "XZ": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, -1]},
     "YZ": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]},
 }
 
@@ -415,14 +390,40 @@ def profiles_param(step, ctx):
     return picks or "all"
 
 
+def through_all_params(step, ctx):
+    """A Through All extrude. Fusion does not record which way it ran, but the faces it left do:
+    whichever side of the sketch plane they are on is the side it cut."""
+    frame = next((f for f in ((ctx.get("frames") or {}).get(p.get("sketch"))
+                              for p in step.get("profiles") or []) if f), None)
+    sides = set()
+    if frame and step.get("face_points"):
+        x, y, o = frame["x_dir"], frame["y_dir"], frame["origin"]
+        n = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]
+        for q in step["face_points"]:
+            s = sum((q[i] - o[i]) * n[i] for i in range(3))
+            if abs(s) > 1e-4:
+                sides.add("positive" if s > 0 else "negative")
+    if not sides and op_of(step) != "cut":
+        raise Skip("through-all extrude with no faces to tell which way it ran")
+    params = {"through_all": True}
+    if len(sides) == 1:
+        params["direction"] = sides.pop()
+    else:
+        params["through_all2"] = True   # both sides, or a cut that left no faces to read
+    return params
+
+
 def emit_extrude(step, out, ctx):
     d = expr(step.get("distance"))
     to = step.get("to_point")
-    if not d and not to:
+    through = step.get("extent_definition") == "ThroughAllExtentDefinition"
+    if not d and not to and not through:
         raise Skip("no distance expression and no target ({})".format(
             step.get("extent_definition") or "unknown extent"))
 
-    if d:
+    if through and not d and not to:
+        params = through_all_params(step, ctx)
+    elif d:
         params = {"distance": d}
     else:
         # "To object": the extrude runs until it meets something. Saying where that something is
@@ -438,7 +439,8 @@ def emit_extrude(step, out, ctx):
     t = expr(step.get("taper"))
     if t and not str(t).startswith("0"):
         params["taper"] = t
-    if str(step.get("extent_type")) == "2" or step.get("is_symmetric") in (True, "True"):
+    if (str(step.get("extent_type")) == "2" or step.get("is_symmetric") in (True, "True")) \
+            and "through_all" not in params:
         params["direction"] = "symmetric"
     d2 = expr(step.get("distance_two"))
     if d2:
@@ -610,7 +612,7 @@ HANDLERS = {
 
 
 def plain_profiles(cmds):
-    """Profile picks carry Fusion's area and centroid (`_fusion`) so that rebuild_component.py can
+    """Profile picks carry Fusion's area and centroid (`_fusion`) so that f2s component can
     match them against the regions SolidCraft finds. A plain translation has no such step: pick
     each profile by the point Fusion recorded inside it."""
     for c in cmds:
@@ -620,10 +622,164 @@ def plain_profiles(cmds):
             c["params"]["profiles"] = pts or "all"
 
 
-def translate(doc, with_constraints=False):
-    """Timeline document -> (command script, coverage report)."""
+# ---------------------------------------------------------------------------
+# profiles
+# ---------------------------------------------------------------------------
+
+def match_profiles(picks, found):
+    """Indices of the SolidCraft regions that are Fusion's picks.
+
+    A single point cannot name a region: the centre of a ring lies in the hole, and a ring and
+    the disc inside it share it. Area and centroid together can. `found` maps a sketch name to the
+    profiles `sketch.inspect` reports for it.
+    """
+    out = []
+    for pick in picks:
+        f = pick["_fusion"]
+        cands = found.get(f["sketch"]) or []
+        area, cen = f.get("area"), f.get("centroid")
+        same = [q for q in cands if area and abs(q["area_mm2"] - area) <= max(0.02, 0.005 * area)]
+        if not same:
+            raise Skip("profile of area {} not found in {} (have {})".format(
+                area, f["sketch"], [round(q["area_mm2"], 3) for q in cands]))
+        # Fusion's areaProperties().centroid is in SKETCH space (recorded as "centroid_model").
+        best = min(same, key=lambda q: math.dist(q["centroid_sketch"], cen[:2]) if cen else 0)
+        if best["index"] not in out:
+            out.append(best["index"])
+    return out
+
+
+def inspect_sketches(cli, params_cmds, blocks):
+    """Draw each sketch in SolidCraft and ask what regions it has, in as few runs as possible.
+
+    Returns (found, broken): sketch name -> profiles, and sketch name -> why it could not be drawn.
+    """
+    found, broken = {}, {}
+    todo = list(blocks)
+    with tempfile.TemporaryDirectory() as work:
+        script, out = os.path.join(work, "p.json"), os.path.join(work, "r.json")
+        while todo:
+            cmds, at, owner = list(params_cmds), {}, {}
+            for name in todo:
+                for c in blocks[name]:
+                    owner[len(cmds)] = name
+                    cmds.append(c)
+                at[len(cmds)] = name
+                cmds.append({"command": "sketch.inspect", "params": {"sketch": name}})
+            with open(script, "w", encoding="utf-8") as fh:
+                json.dump({"commands": cmds}, fh)
+            if os.path.exists(out):
+                os.remove(out)
+            try:
+                subprocess.run([cli, "run", script, "--results", "--quiet", "--json-out", out],
+                               capture_output=True, text=True, timeout=300)
+                with open(out, encoding="utf-8") as fh:
+                    r = json.load(fh)
+            except (OSError, ValueError, subprocess.TimeoutExpired) as e:
+                broken.update((n, "sketch probe failed: {}".format(type(e).__name__)) for n in todo)
+                break
+            results = r["results"] if isinstance(r, dict) else r
+            for i, name in at.items():
+                if i < len(results):
+                    found[name] = results[i].get("profiles") or []
+            todo = [n for n in todo if n not in found]
+            if not todo:
+                break
+            # A step failed and the run stopped there: drop that sketch and carry on with the rest.
+            error = (r.get("error") or {}) if isinstance(r, dict) else {}
+            bad = owner.get(error.get("step"), owner.get(len(results), todo[0]))
+            broken[bad] = str(error.get("error") or "sketch could not be built")[:200]
+            todo = [n for n in todo if n != bad]
+    return found, broken
+
+
+def resolve_profiles(cli, cmds, spans, ctx):
+    """Replace each feature's Fusion profile picks with the SolidCraft regions that match them.
+
+    A feature whose profiles cannot be matched is dropped and reported, never guessed at.
+    """
+    wanted = {}   # command index -> sketch names its picks come from
+    for i, c in enumerate(cmds):
+        prof = c.get("params", {}).get("profiles")
+        if isinstance(prof, list) and prof and isinstance(prof[0], dict) and "_fusion" in prof[0]:
+            wanted[i] = {q["_fusion"]["sketch"] for q in prof}
+    if not wanted:
+        return cmds
+
+    needed = set().union(*wanted.values())
+    blocks, span_of = {}, {}
+    for rec, start, end in spans:
+        if start < end and cmds[start]["command"] == "sketch.create":
+            name = cmds[start]["params"]["name"]
+            if name in needed:
+                blocks[name] = cmds[start:end]
+                span_of[name] = (rec, start, end)
+    params_cmds = [c for c in cmds if c["command"] == "parameters.add"]
+    found, broken = inspect_sketches(cli, params_cmds, blocks)
+
+    drop = {}   # command index -> (record, reason)
+    for name, why in broken.items():
+        rec, start, end = span_of[name]
+        for i in range(start, end):
+            drop[i] = (rec, why)
+    for i, names in wanted.items():
+        rec = next(r for r, start, end in spans if start <= i < end)
+        picks = cmds[i]["params"]["profiles"]
+        try:
+            if len(names) != 1:
+                raise Skip("profiles come from several sketches")
+            name = next(iter(names))
+            if name in broken:
+                raise Skip("its sketch could not be drawn: " + broken[name])
+            try:
+                indices = match_profiles(picks, found)
+            except Skip as first:
+                indices = _flip_arcs(cli, cmds, params_cmds, blocks, span_of, ctx, name, picks)
+                if indices is None:
+                    raise first
+            cmds[i]["params"]["profiles"] = indices
+            cmds[i]["params"]["exact_regions"] = True
+        except Skip as e:
+            drop[i] = (rec, str(e))
+
+    for rec, why in drop.values():
+        rec.update(status="untranslated", reason=why)
+    return [c for i, c in enumerate(cmds) if i not in drop]
+
+
+def _flip_arcs(cli, cmds, params_cmds, blocks, span_of, ctx, name, picks):
+    """Fusion can hold one arc twice with its ends swapped; try the other direction of each."""
+    alts = (ctx.get("arc_alts") or {}).get(name) or []
+    if not alts or name not in span_of:
+        return None
+    _rec, start, end = span_of[name]
+    at = [k for k in alts[:4] if start <= k < end]
+    for mask in range(1, 1 << len(at)):
+        trial = copy.deepcopy(cmds[start:end])
+        for j, k in enumerate(at):
+            if mask >> j & 1:
+                p = trial[k - start]["params"]
+                p["start"], p["end"] = p["end"], p["start"]
+        found, _broken = inspect_sketches(cli, params_cmds, {name: trial})
+        try:
+            indices = match_profiles(picks, found)
+        except Skip:
+            continue
+        cmds[start:end] = trial
+        blocks[name] = trial
+        return indices
+    return None
+
+
+def translate(doc, with_constraints=False, cli=None):
+    """Timeline document -> (command script, coverage report).
+
+    With `cli`, sketch profiles are matched by area and centroid against what SolidCraft finds;
+    without it they are picked by one point each, which is often wrong.
+    """
     cmds = []
     steps = []
+    spans = []   # (step record, first command, one past last)
     ctx = {"sketches": set(), "constraints": with_constraints}
 
     # Fusion's auto-named model parameters ("d4") are driven by features, not set by hand, so
@@ -684,6 +840,7 @@ def translate(doc, with_constraints=False):
         try:
             detail = handler(step, cmds, ctx) or {}
             rec.update(status="translated", commands=len(cmds) - mark, **detail)
+            spans.append((rec, mark, len(cmds)))
         except Skip as e:
             del cmds[mark:]  # never leave half a feature behind
             rec.update(status="untranslated", reason=str(e))
@@ -692,7 +849,10 @@ def translate(doc, with_constraints=False):
             rec.update(status="error", reason="{}: {}".format(type(e).__name__, e))
         steps.append(rec)
 
-    plain_profiles(cmds)
+    if cli:
+        cmds = resolve_profiles(cli, cmds, spans, ctx)
+    else:
+        plain_profiles(cmds)
     done = sum(1 for s in steps if s["status"] == "translated")
     report = {
         "design": doc.get("name"),
@@ -784,7 +944,7 @@ def compare_to_fusion(report, rel_stem, volumes):
 def one(path, out_path, cli, do_verify, with_constraints=False):
     with open(path, encoding="utf-8") as fh:
         doc = json.load(fh)
-    script, report = translate(doc, with_constraints)
+    script, report = translate(doc, with_constraints, cli if os.path.exists(cli) else None)
 
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
     with open(out_path, "w", encoding="utf-8") as fh:

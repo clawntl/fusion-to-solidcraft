@@ -1,0 +1,21 @@
+[project]
+name = "fusion-to-solidcraft"
+version = "0.1.0"
+description = "Convert Fusion 360 designs to SolidCraft, checked against Fusion's measurements"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+dependencies = []
+
+[project.optional-dependencies]
+inventory = ["zstandard"]
+
+[project.scripts]
+f2s = "fusion2solidcraft.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["fusion2solidcraft"]

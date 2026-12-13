@@ -7,10 +7,10 @@ manifest recording the volume and area Fusion measured. This one imports each ST
 with solidcraft-cli, and fails loudly where the two disagree -- so a silent geometry loss shows up
 as a number, not as something you notice months later.
 
-    python migrate.py                     check the export, write reports
-    python migrate.py --convert           also save a .solidcraft design per part
-    python migrate.py --thumbs            also render a PNG per part
-    python migrate.py --only Bracket      restrict to paths matching a substring
+    f2s check-step                     check the export, write reports
+    f2s check-step --convert           also save a .solidcraft design per part
+    f2s check-step --thumbs            also render a PNG per part
+    f2s check-step --only Bracket      restrict to paths matching a substring
 
 Exit status is non-zero if any design failed, so it can gate a migration.
 """
@@ -19,35 +19,13 @@ import argparse
 import concurrent.futures
 import json
 import os
-import shutil
 import subprocess
 import sys
 
+from .solidcraft import DEFAULT_CLI
+
 HOME = os.path.expanduser("~")
 
-
-def find_cli():
-    """Locate solidcraft-cli: $SOLIDCRAFT_CLI, PATH, a local cargo build, then a portable unzip."""
-    env = os.environ.get("SOLIDCRAFT_CLI")
-    if env and os.path.exists(env):
-        return env
-    exe = "solidcraft-cli.exe" if os.name == "nt" else "solidcraft-cli"
-    found = shutil.which(exe) or shutil.which("solidcraft-cli")
-    if found:
-        return found
-    here = os.path.dirname(os.path.abspath(__file__))
-    for rel in ("../../target/release", "../../target/debug"):
-        p = os.path.join(here, rel, exe)
-        if os.path.exists(p):
-            return os.path.abspath(p)
-    import glob
-    for p in sorted(glob.glob(os.path.join(
-            os.path.expanduser("~"), "tools", "solidcraft", "*", exe)), reverse=True):
-        return p
-    return exe  # let the OS report it, with a name the user recognises
-
-
-DEFAULT_CLI = find_cli()
 
 DEFAULT_EXPORT = os.path.join(HOME, "cad", "fusion-export")
 DEFAULT_OUT = os.path.join(HOME, "cad", "fusion-import")
@@ -146,7 +124,7 @@ def check(cli, step_path, expected, out_dir, rel, convert, thumbs):
     if convert:
         native = stem + ".solidcraft"
         code, out, err = run_cli(cli, ["run", "--in", step_path, "--save", native, "--quiet"])
-        if not os.path.exists(native):
+        if code != 0 or not os.path.exists(native):
             rec["status"] = "convert-failed" if rec["status"] == "ok" else rec["status"]
             rec["notes"].append("save failed: {}".format((err or out or "").strip()[:200]))
         else:

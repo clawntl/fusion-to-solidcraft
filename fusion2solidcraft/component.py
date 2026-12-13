@@ -8,7 +8,7 @@ renamed to Fusion's names, so later steps can name bodies the way Fusion did. Wh
 inputs were not recorded (combine targets and tools, split tools) the candidates are tried in turn
 and the one that reproduces Fusion's bodies is kept.
 
-usage: rebuild_component.py <timeline.json> <component> <out.json> [--report report.json] [--upto N]
+usage: f2s component <timeline.json> <component> <out.json> [--report report.json] [--upto N]
 """
 import argparse
 import copy
@@ -17,13 +17,11 @@ import json
 import math
 import os
 import subprocess
-import sys
 import tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import timeline_to_solidcraft as t2sc  # noqa: E402  (sketches, extrudes, fillets, chamfers)
+from . import translate as t2sc  # sketches, extrudes, fillets, chamfers
+from .solidcraft import DEFAULT_CLI as CLI
 
-CLI = t2sc.DEFAULT_CLI
 WORK = tempfile.mkdtemp(prefix="rebuild_component_")
 VOL_TOL = 0.002      # relative volume difference accepted per body
 POS_TOL = 0.05       # mm, centre of mass
@@ -232,19 +230,7 @@ class Builder:
         prof = params.get("profiles")
         if not (isinstance(prof, list) and prof and isinstance(prof[0], dict) and "_fusion" in prof[0]):
             return params
-        picks = []
-        for p in prof:
-            f = p["_fusion"]
-            cands = self.ctx["profiles"].get(f["sketch"]) or []
-            area, cen = f.get("area"), f.get("centroid")
-            same = [q for q in cands if area and abs(q["area_mm2"] - area) <= max(0.02, 0.005 * area)]
-            if not same:
-                raise t2sc.Skip("profile of area {} not found in {} (have {})".format(
-                    area, f["sketch"], [round(q["area_mm2"], 3) for q in cands]))
-            # Fusion's areaProperties().centroid is in SKETCH space (recorded as "centroid_model").
-            best = min(same, key=lambda q: math.dist(q["centroid_sketch"], cen[:2]) if cen else 0)
-            if best["index"] not in picks:
-                picks.append(best["index"])
+        picks = t2sc.match_profiles(prof, self.ctx["profiles"])
         params["profiles"] = picks
         params["exact_regions"] = True
         return params

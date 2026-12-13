@@ -9,9 +9,9 @@ decompresses the frames itself.
 The output is a contact sheet: every design you own, with its picture, cross-referenced against
 the STEP migration so you can see at a glance what came across and what still needs attention.
 
-    python f3d_inventory.py                       inventory ~/cad/fusion-export
-    python f3d_inventory.py --root ~/Downloads    somewhere else (e.g. an Autodesk take-out)
-    python f3d_inventory.py --open                open the contact sheet when done
+    f2s inventory                       inventory ~/cad/fusion-export
+    f2s inventory --root ~/Downloads    somewhere else (e.g. an Autodesk take-out)
+    f2s inventory --open                open the contact sheet when done
 
 Needs: pip install --user zstandard
 """

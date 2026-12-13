@@ -52,7 +52,8 @@ previews/
 
 __pycache__/
 *.pyc
+.venv/
 
 # Golden-run leftovers (invented shapes, regenerated every run)
 *.bak
-golden/_bump*
+tests/_bump*

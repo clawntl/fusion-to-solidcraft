@@ -3,19 +3,17 @@ relations, then let AutoConstrain take each sketch to dof 0. Geometry must not m
 points are compared before and after, and a relation that moves anything (or is refused) is left
 out.
 
-usage: constrain_sketches.py <timeline.json> <component> <in.json> <out.json>"""
+usage: f2s constrain <timeline.json> <component> <in.json> <out.json>"""
+import argparse
 import json
 import math
 import os
 import re
 import subprocess
-import sys
 import tempfile
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import timeline_to_solidcraft  # noqa: E402
+from .solidcraft import DEFAULT_CLI as CLI
 
-CLI = timeline_to_solidcraft.DEFAULT_CLI
 WORK = tempfile.mkdtemp(prefix="cons_")
 TOL = 1e-4      # mm: how far a point may move
 LOG = []
@@ -209,7 +207,7 @@ def moved(before, after):
     return max((d2(before[k], after[k]) for k in before if k in after), default=0.0)
 
 
-def main(tl, comp, src, dst):
+def constrain(tl, comp, src, dst):
     doc = json.load(open(tl, encoding="utf-8"))
     cmds = json.load(open(src, encoding="utf-8"))["commands"]
     out = list(cmds)
@@ -277,13 +275,16 @@ def main(tl, comp, src, dst):
     json.dump(LOG, open(dst[:-5] + ".cons.json", "w", encoding="utf-8"), indent=1)
 
 
-if __name__ == "__main__":
-    import argparse
+def main():
     ap = argparse.ArgumentParser(description=__doc__.split(chr(10) * 2)[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("timeline", help="the design's .timeline.json")
     ap.add_argument("component", help="the Fusion component the script builds")
-    ap.add_argument("script", help="a finished SolidCraft command script (e.g. from rebuild_component.py)")
+    ap.add_argument("script", help="a finished SolidCraft command script (e.g. from f2s component)")
     ap.add_argument("out", help="where to write the constrained script; <out>.cons.json gets the log")
     a = ap.parse_args()
-    main(a.timeline, a.component, a.script, a.out)
+    constrain(a.timeline, a.component, a.script, a.out)
+
+
+if __name__ == "__main__":
+    main()

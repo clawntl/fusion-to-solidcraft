@@ -10,15 +10,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
-      # The golden suite (golden/run_golden.py) needs solidcraft-cli, which this job does not
+      # The golden suite (tests/golden.py) needs solidcraft-cli, which this job does not
       # build; run it locally. The Fusion scripts import `adsk`, which exists only inside Fusion,
       # so they are byte-compiled here, not imported.
-      - run: python -m compileall -q .
+      - run: uv sync --locked
+      - run: uv run python -m compileall -q fusion fusion2solidcraft tests
       - name: CLI entry points load
         run: |
-          for f in migrate.py build_library.py timeline_to_solidcraft.py f3d_inventory.py rebuild_component.py constrain_sketches.py; do
-            python "$f" --help > /dev/null
+          for c in convert translate scorecard library check-step component constrain inventory; do
+            uv run f2s "$c" --help > /dev/null
           done
