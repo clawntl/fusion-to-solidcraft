@@ -21,6 +21,7 @@ import tempfile
 
 from . import translate as t2sc  # sketches, extrudes, fillets, chamfers
 from .solidcraft import DEFAULT_CLI as CLI
+from .translate import axis_param, frame_point
 
 WORK = tempfile.mkdtemp(prefix="rebuild_component_")
 VOL_TOL = 0.002      # relative volume difference accepted per body
@@ -135,38 +136,6 @@ def renames(pairs):
 
 # --------------------------------------------------------------------------- geometry helpers
 
-def frame_point(frame, uv):
-    o, x, y = frame["origin"], frame["x_dir"], frame["y_dir"]
-    return [o[i] + uv[0] * x[i] + uv[1] * y[i] for i in range(3)]
-
-
-def axis_param(step, ctx):
-    """A revolve or pattern axis as SolidCraft takes it, in component space."""
-    ag = step.get("axis_geometry") or {}
-    obj = ag.get("object")
-    if obj in ("SketchLine",) or (step.get("axis") or {}).get("kind") == "SketchLine":
-        ax = step.get("axis") or {}
-        frame = None
-        for p in step.get("profiles") or []:
-            frame = (ctx.get("frames") or {}).get(p.get("sketch"))
-            if frame:
-                break
-        s, e = ax.get("start"), ax.get("end")
-        if frame and s and e:
-            a, b = frame_point(frame, s[:2]), frame_point(frame, e[:2])
-            return {"origin": a, "dir": [b[i] - a[i] for i in range(3)]}
-    if ag.get("geometry") in ("Cylinder", "Cone", "Torus") and ag.get("origin") and ag.get("axis"):
-        return {"origin": ag["origin"], "dir": ag["axis"]}
-    if ag.get("geometry") in ("Circle3D", "Arc3D") and ag.get("center") and ag.get("normal"):
-        return {"origin": ag["center"], "dir": ag["normal"]}
-    if ag.get("geometry") in ("InfiniteLine3D", "Line3D"):
-        if ag.get("origin") and ag.get("direction"):
-            return {"origin": ag["origin"], "dir": ag["direction"]}
-        if ag.get("start") and ag.get("end"):
-            return {"origin": ag["start"], "dir": [ag["end"][i] - ag["start"][i] for i in range(3)]}
-    raise t2sc.Skip("axis not usable: {}".format(json.dumps(ag)[:200]))
-
-
 def plane_param(g):
     if not g:
         return None
@@ -273,6 +242,12 @@ class Builder:
                     st.pop("to_point_missing", None)
                     t2sc.emit_extrude(st, out, self.ctx)
                     out[-1]["params"]["_box_distance"] = True
+                if t2sc.text_picks(step)[0]:
+                    drawn = t2sc.draw_texts(CLI, out)
+                    for c in drawn:
+                        if c["command"] == "solid.extrude":
+                            c["params"] = self.resolve(c["params"])
+                    return self.with_participants(step, [drawn], prev)
                 p = out[-1]["params"]
             else:
                 try:

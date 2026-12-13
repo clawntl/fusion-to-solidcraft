@@ -39,10 +39,13 @@ def convert(args):
     ap.add_argument("--export", default=os.path.join(home, "fusion-export"))
     ap.add_argument("--scripts", default=os.path.join(home, "rebuilt"))
     ap.add_argument("--out", default=os.path.join(home, "solidcraft-library"))
+    ap.add_argument("--overwrite", action="store_true",
+                    help="also replace files edited since they were written")
     a = ap.parse_args(args)
     run("translate", [a.timelines, "--all", "--outdir", a.scripts, "--against", a.export])
     return run("library", ["--timelines", a.timelines, "--export", a.export,
-                           "--scripts", a.scripts, "--out", a.out])
+                           "--scripts", a.scripts, "--out", a.out]
+               + (["--overwrite"] if a.overwrite else []))
 
 
 def main():

@@ -17,6 +17,7 @@ import adsk.core
 import adsk.fusion
 import traceback
 import json
+import math
 import os
 import re
 import time
@@ -28,7 +29,7 @@ SKETCH_GEOMETRY = True   # curve-by-curve sketch contents (the bulk of the outpu
 
 # Bumped whenever the captured shape changes, so re-running upgrades older files in place
 # instead of skipping them -- a resumable run should not also mean a stale one.
-SCHEMA = 18
+SCHEMA = 19
 
 # A fillet consumes the edges it rounds, so they are absent from the finished body and can only
 # be read with the model rolled back to that step. That costs a recompute per such feature, so
@@ -617,6 +618,35 @@ def path_of(ent):
     return pts or None
 
 
+def describe_text(t):
+    """A sketch text: what it says, how it is set, and the outlines Fusion drew for it.
+
+    A text has no profile to take a point in, and neither its angle nor its flip flags fully say
+    how the letters lie, so the letters themselves are recorded, as polylines.
+    """
+    rec = {"words": get(t, "text"), "font": get(t, "fontName"),
+           "style": get(t, "textStyle"),
+           "flip_horizontal": bool(get(t, "isHorizontalFlip")),
+           "flip_vertical": bool(get(t, "isVerticalFlip"))}
+    h = get(t, "height")
+    if isinstance(h, float):
+        rec["height_mm"] = round(h * MM, 9)
+    sk = get(t, "parentSketch")
+    if sk is not None:
+        rec["sketch"] = get(sk, "name")
+    try:
+        outline = []
+        for curve in as_items(t.asCurves()):
+            ev = curve.evaluator
+            _ok, start, end = ev.getParameterExtents()
+            _ok, points = ev.getStrokes(start, end, 0.001)   # centimetres: 0.01 mm
+            outline.append([pt(p) for p in points])
+        rec["outline"] = outline
+    except Exception as e:
+        rec["outline_error"] = str(e)[:200]
+    return rec
+
+
 def unmapped_pick(p, why):
     """What an unreadable profile actually IS, plus whatever identity can be had from it.
 
@@ -643,6 +673,8 @@ def unmapped_pick(p, why):
         rec["probe"] = probe(p)
     except Exception:
         pass
+    if rec["type"] == "SketchText":
+        rec["text"] = describe_text(p)
     # A face knows its own area and carries a point guaranteed to lie ON it; a sketch profile
     # answers the same questions through areaProperties. Try both spellings.
     try:
@@ -1511,7 +1543,7 @@ def describe_feature(ent, index=None):
             rec["face_points"] = pts
             rec["face_pick_source"] = src
 
-    if "Draft" in kind or "Shell" in kind:
+    if "Draft" in kind or "Shell" in kind or ("OffsetFaces" in kind and not rec.get("face_points")):
         # ALWAYS roll these back, even when the finished body did answer. The feature reshaped
         # the faces it was given, so a point read afterwards lies on the tilted face, not the
         # one that was picked -- a fraction of a millimetre off on a shallow draft, enough to select

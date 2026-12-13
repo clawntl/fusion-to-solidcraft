@@ -37,8 +37,8 @@ uv run python tests/golden.py
 ```
 
 `convert` uses the default folders under `~/cad`; `--timelines`, `--export`, `--scripts` and
-`--out` change them. It overwrites files of the same name in the output folder, so keep
-hand-edited designs elsewhere. `uv run f2s` lists the other commands.
+`--out` change them. A file in the output folder that was edited since it was written is kept, and
+the new one is saved beside it as `<name>.rebuilt.solidcraft`; `--overwrite` replaces it. `uv run f2s` lists the other commands.
 
 ## Layout
 
@@ -173,13 +173,18 @@ A rebuild is checked against Fusion's numbers, not against "it built":
 
 `f2s library` calls a rebuild editable (`parametric`) only when its volume is within 1e-3 of
 Fusion's and its bounding box is within 0.1 mm of the STEP export's. Otherwise the STEP import is
-used. A rebuild with nothing to compare against is marked `unverified`, and one that differs with
-no STEP to use instead is marked `mismatch`.
+used. A rebuild with nothing to compare against is marked `unverified`. A file that differs from
+Fusion's volume anyway (a rebuild with no STEP to use instead, or a STEP that imports wrongly) is
+marked `mismatch`.
+
+`f2s scorecard` also moves each length parameter of every editable design up and down by 5% and
+reports the ones that no longer build.
 
 `tests/golden.py` is the regression suite for the translator. It writes timelines for
 invented shapes whose volumes are known in closed form (a rounded plate, a chamfered block, a
 shelled box, a parametric plate rebuilt at a second thickness, a constrained sketch, a ring profile,
-Through All cuts both ways) plus a check of the library's match test and negative
+Through All cuts both ways, revolves about a sketch line and an offset axis, sketch text) plus checks
+of the library's match test and edit protection, the scorecard, and negative
 controls (an unmapped feature type and a suppressed feature, which must be reported, not
 translated), translates and builds them, and compares. It needs `solidcraft-cli`; it does not
 need Fusion.
@@ -189,7 +194,10 @@ need Fusion.
 `f2s translate` (one pass over the whole design), as of the mid-October 2026 survey:
 
 - **Translated:** sketches, extrude (including Through All; its direction is read from the faces
-  it left), revolve, fillet, chamfer, shell, draft, offset faces. Sketch profiles are matched by
+  it left), revolve (including about sketch lines and offset axes), sketch text, fillet, chamfer,
+  shell, draft, offset faces. Sketch text becomes editable SolidCraft text when that reproduces
+  the outline Fusion drew, and the outline itself when it does not (a mirrored text, or a font that
+  is not installed). It needs a timeline at schema 19. Sketch profiles are matched by
   area and centroid against what SolidCraft finds, so translating needs `solidcraft-cli`; without
   it they are picked by a single point, which is often wrong.
   Sketch constraints and dimensions only with `--constraints`, best effort and unchecked; use

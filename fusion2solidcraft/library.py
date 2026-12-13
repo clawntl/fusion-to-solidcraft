@@ -15,7 +15,8 @@ Routes, in order of preference:
   geometry    no usable timeline, or the rebuild failed or did not match; the STEP export is
               imported instead, which is exact but frozen
   unverified  the rebuild built, but there is no Fusion measurement or STEP to check it against
-  mismatch    the rebuild does not match and there is no STEP to fall back on
+  mismatch    what was written differs from Fusion: a rebuild with no STEP to fall back on, or a
+              STEP import with the wrong volume
   none        neither was available
 
 A design with no timeline in Fusion is not a failure of this tool: in a typical hub many designs
@@ -28,10 +29,13 @@ the correct answer rather than a consolation.
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 
 from .solidcraft import find_cli
 from .translate import REBUILD_TOL, fusion_volumes
@@ -132,7 +136,54 @@ def untranslated_steps(script):
         return 0
 
 
-def build_one(cli, rel, script, step, out_root, timeline_json=None, want_volume=None):
+def file_hash(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def is_ours(path, previous, built_at):
+    """Is the file at `path` still what an earlier run wrote there, untouched since?
+
+    `previous` is that run's record for the design. A record with no hash comes from before
+    hashes were kept, so the file counts as ours if it is no newer than that run (`built_at`).
+    A file with no record at all was not put there by us.
+    """
+    if not previous:
+        return False
+    if "sha256" in previous:
+        return file_hash(path) == previous["sha256"]
+    return built_at is not None and os.path.getmtime(path) <= built_at + 1
+
+
+def build_one(cli, rel, script, step, out_root, timeline_json=None, want_volume=None,
+              previous=None, built_at=None, overwrite=False):
+    """Build one design aside, then put it in place without destroying anyone's edits."""
+    final = os.path.join(out_root, rel + ".solidcraft")
+    with tempfile.TemporaryDirectory() as work:
+        rec, built = _build(cli, rel, script, step, work, timeline_json, want_volume)
+        if not built:
+            if os.path.exists(final):
+                rec["notes"].append("an older file is still there; it was not written by this run")
+                if previous and "sha256" in previous:
+                    rec["sha256"] = previous["sha256"]
+                elif not (previous and is_ours(final, previous, built_at)):
+                    rec["sha256"] = ""
+            return rec, None
+        os.makedirs(os.path.dirname(final) or ".", exist_ok=True)
+        if overwrite or not os.path.exists(final) or is_ours(final, previous, built_at):
+            shutil.move(built, final)
+            rec["sha256"] = file_hash(final)
+            return rec, final
+        aside = final[: -len(".solidcraft")] + ".rebuilt.solidcraft"
+        shutil.move(built, aside)
+        # remember what we last wrote there ("" if unknown) so the file stays protected
+        rec["sha256"] = (previous or {}).get("sha256", "")
+        rec["kept_edited_file"] = True
+        rec["notes"].append("kept the edited file; this run's output is " + os.path.basename(aside))
+        return rec, aside
+
+
+def _build(cli, rel, script, step, out_root, timeline_json=None, want_volume=None):
     """Produce the best .solidcraft for one design."""
     rec = {"design": rel, "route": "none", "notes": []}
     dest = os.path.join(out_root, rel + ".solidcraft")
@@ -220,6 +271,10 @@ def build_one(cli, rel, script, step, out_root, timeline_json=None, want_volume=
             if d and d.get("body_count"):
                 rec.update(route="geometry", bodies=d["body_count"],
                            volume_mm3=(d.get("total") or {}).get("volume_mm3"))
+                verdict, why = check_rebuild(d, None, want_volume)
+                if verdict == "mismatch":
+                    rec["route"] = "mismatch"
+                    rec["notes"].append("STEP import does not match Fusion: " + why)
                 return rec, dest
             os.remove(dest)
         rec["notes"].append("STEP import failed")
@@ -228,8 +283,6 @@ def build_one(cli, rel, script, step, out_root, timeline_json=None, want_volume=
     else:
         rec["notes"].append("no STEP export to fall back on -- run ExportAllDesigns in Fusion")
 
-    if os.path.exists(dest):
-        rec["notes"].append("an older file is still there; it was not written by this run")
     return rec, None
 
 
@@ -241,6 +294,8 @@ def main():
     ap.add_argument("--out", default=os.path.join(HOME, "cad", "solidcraft-library"))
     ap.add_argument("--only", default=None)
     ap.add_argument("--jobs", type=int, default=4)
+    ap.add_argument("--overwrite", action="store_true",
+                    help="also replace files that were changed since this tool wrote them")
     ap.add_argument("--cli", default=None)
     args = ap.parse_args()
 
@@ -272,6 +327,12 @@ def main():
 
     print("building %d designs into %s\n" % (len(designs), args.out))
     os.makedirs(args.out, exist_ok=True)
+    previous, built_at = {}, None
+    index = os.path.join(args.out, "library.json")
+    if os.path.exists(index):
+        built_at = os.path.getmtime(index)
+        with open(index, encoding="utf-8") as fh:
+            previous = {r["design"]: r for r in json.load(fh).get("designs", [])}
 
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
@@ -280,7 +341,8 @@ def main():
             script = os.path.join(args.scripts, rel + ".json")
             tl = os.path.join(args.timelines, rel + ".timeline.json")
             futs[pool.submit(build_one, cli, rel, script, src.get("step"),
-                             args.out, tl, volumes.get(rel.lower()))] = rel
+                             args.out, tl, volumes.get(rel.lower()),
+                             previous.get(rel), built_at, args.overwrite)] = rel
         for fut in concurrent.futures.as_completed(futs):
             rec, _dest = fut.result()
             results.append(rec)
@@ -292,6 +354,9 @@ def main():
                                         "; ".join(rec["notes"])[:50]
                                         if rec["route"] in ("none", "partial", "mismatch") else ""))
 
+    if args.only:
+        done = {r["design"] for r in results}
+        results += [r for d, r in previous.items() if d not in done]
     results.sort(key=lambda r: r["design"])
     with open(os.path.join(args.out, "library.json"), "w", encoding="utf-8") as fh:
         json.dump({"count": len(results), "designs": results}, fh, indent=2)
@@ -303,7 +368,7 @@ def main():
     print("\n%d designs" % len(results))
     print("  %3d solid, with timeline intact (editable) and matching the original" % n["parametric"])
     print("  %3d rebuilt but UNCHECKED: no Fusion measurement or STEP" % n["unverified"])
-    print("  %3d MISMATCH: rebuild differs and there is no STEP to use instead" % n["mismatch"])
+    print("  %3d MISMATCH: the file differs from Fusion's volume" % n["mismatch"])
     print("  %3d sketch-only designs, fully migrated" % n["sketches"])
     print("  %3d assemblies, rebuilt EMPTY (occurrences not translated)" % n["assembly"])
     print("  %3d PARTIAL: sketches rebuilt, solid features missing" % n["partial"])
@@ -312,6 +377,9 @@ def main():
     if not os.path.isdir(args.export):
         print("\nNo STEP exports found. Running ExportAllDesigns in Fusion would give the"
               "\ngeometry route to every design that has no usable timeline.")
+    kept = sum(1 for r in results if r.get("kept_edited_file"))
+    if kept:
+        print("\n%d edited files kept; the new output is beside each as *.rebuilt.solidcraft" % kept)
     print("\nlibrary: %s" % args.out)
     return 1 if (n["none"] or n["partial"] or n["assembly"] or n["mismatch"]) else 0
 

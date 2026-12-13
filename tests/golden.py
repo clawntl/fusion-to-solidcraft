@@ -22,8 +22,9 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
-from fusion2solidcraft.library import build_one, check_rebuild  # noqa: E402
-from fusion2solidcraft.scorecard import compare, score  # noqa: E402
+from fusion2solidcraft.component import Builder  # noqa: E402
+from fusion2solidcraft.library import bounds, build_one, check_rebuild  # noqa: E402
+from fusion2solidcraft.scorecard import compare, edit_test, score, survives  # noqa: E402
 from fusion2solidcraft.solidcraft import find_cli  # noqa: E402
 
 CLI = find_cli()
@@ -211,6 +212,82 @@ def stale_file_check(failures):
         failures.append(("LibraryGate", "leftover file reported as " + route))
 
 
+def component_text_check(failures):
+    """The component rebuilder shares the extrude, so it must draw texts too."""
+    outline = [[[0, 0, 0], [5, 0, 0]], [[5, 0, 0], [5, 8, 0]], [[5, 8, 0], [0, 8, 0]],
+               [[0, 8, 0], [0, 0, 0]]]
+    step = {"index": 1, "name": "Extrude1", "entity": "ExtrudeFeature", "operation": "3",
+            "distance": {"expression": "2 mm", "value_mm": 2.0},
+            "profiles_unmapped": [{"type": "SketchText", "bbox_model": [[0, 0, 0], [5, 8, 0]],
+                                   "text": {"sketch": "S", "words": "I", "font": "No Such Font",
+                                            "height_mm": 8.0, "outline": outline}}]}
+    builder = Builder({"timeline": [step]}, "Part")
+    builder.ctx["planes"] = {"S": "XY"}
+    try:
+        cmds = builder.candidates(step)[0]
+        ok = not any("_fusion_text" in c["params"] for c in cmds) and \
+            sum(c["command"] == "sketch.line" for c in cmds) == 4
+    except Exception as e:  # noqa: BLE001 - any failure is the test failing
+        ok, cmds = False, repr(e)
+    print("  {:<28} {:<11} {}".format("component rebuilder text", "", "pass" if ok else "FAIL"))
+    if not ok:
+        failures.append(("SketchText", "component: {}".format(cmds)))
+
+
+def keep_edits_check(failures):
+    """A rebuild must not destroy a file changed by hand, on this run or the one after."""
+    with tempfile.TemporaryDirectory() as work:
+        script = os.path.join(work, "box.json")
+        with open(script, "w", encoding="utf-8") as fh:
+            json.dump({"commands": [{"command": "solid.box",
+                                     "params": {"length": 10, "width": 10, "height": 10}}]}, fh)
+        path = os.path.join(work, "Box.solidcraft")
+        first = build_one(CLI, "Box", script, None, work)[0]
+        again = build_one(CLI, "Box", script, None, work, previous=first)[0]
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("edited by hand")
+        kept = build_one(CLI, "Box", script, None, work, previous=again)[0]
+        later = build_one(CLI, "Box", script, None, work, previous=kept)[0]
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            survived = fh.read() == "edited by hand"
+    ok = (not again.get("kept_edited_file") and survived
+          and kept.get("kept_edited_file") and later.get("kept_edited_file"))
+    print("  {:<28} {:<11} {}".format("edited file kept", "", "pass" if ok else "FAIL"))
+    if not ok:
+        failures.append(("LibraryGate", "an edited file was not protected"))
+
+    wrong = {"total": {"volume_mm3": 900.0}, "bodies": []}
+    ok = check_rebuild(wrong, None, 1000.0)[0] == "mismatch"
+    print("  {:<28} {:<11} {}".format("wrong STEP volume", "", "pass" if ok else "FAIL"))
+    if not ok:
+        failures.append(("LibraryGate", "wrong STEP volume not flagged"))
+
+
+def edit_test_check(failures):
+    """A parameter that drives the shape, one that drives nothing, one that breaks it."""
+    with tempfile.TemporaryDirectory() as work:
+        script = os.path.join(work, "p.json")
+        with open(script, "w", encoding="utf-8") as fh:
+            json.dump({"commands": [
+                {"command": "parameters.add", "params": {"name": n, "expression": e, "unit": "mm"}}
+                for n, e in (("side", "10 mm"), ("unused", "3 mm"), ("blend", "4.9 mm"))] + [
+                {"command": "solid.box",
+                 "params": {"length": "side", "width": 10, "height": 10}},
+                # a radius just under half the width: 5 % more cannot be built
+                {"command": "solid.fillet",
+                 "params": {"edges": [[0, 0, 5], [10, 0, 5], [10, 10, 5], [0, 10, 5]],
+                            "radius": "blend"}}]}, fh)
+        saved = os.path.join(work, "p.solidcraft")
+        run([CLI, "run", script, "--quiet", "--save", saved])
+        got = edit_test(CLI, saved)
+    ok = got["parameters"] == 3 and got["inert"] == ["unused"] and got["broken"] == ["side", "blend"]
+    ok = ok and not survives(got) and survives({"parameters": 2, "broken": [], "inert": ["a"]}) \
+        and not survives({"parameters": 1, "broken": [], "inert": ["a"]})
+    print("  {:<28} {:<11} {}".format("parameter edits", "", "pass" if ok else "FAIL"))
+    if not ok:
+        failures.append(("Scorecard", "edit test gave {}".format(got)))
+
+
 def scorecard_check(failures):
     """A design that stops matching must show up as lost."""
     def rec(design, route, volume):
@@ -220,11 +297,112 @@ def scorecard_check(failures):
     before = score([rec("A", "parametric", 100.0), rec("B", "geometry", 100.0)], volumes)
     after = score([rec("A", "geometry", 100.0), rec("B", "parametric", 90.0)], volumes)
     got = compare(before, after)
-    want = {"editable": (["B"], ["A"]), "exact": ([], ["B"])}
+    want = {"editable": (["B"], ["A"]), "exact": ([], ["B"]), "survives_edit": ([], [])}
     print("  {:<28} {:<11} {}".format("scorecard gained and lost", "",
                                       "pass" if got == want else "FAIL"))
     if got != want:
         failures.append(("Scorecard", "got {}".format(got)))
+
+
+def revolve_case(name, x0, axis):
+    """A rectangle on XZ turned about an axis parallel to Z: a tube of known volume."""
+    sk = sketch_rect(5.0, 20.0, x0=x0)
+    sk["plane"] = {"name": "XZ", "kind": "ConstructionPlane"}
+    doc = design(name, [], [
+        {"index": 0, "name": "Sketch1", "entity": "Sketch", "suppressed": False, "sketch": sk},
+        {"index": 1, "name": "Revolve1", "entity": "RevolveFeature", "suppressed": False,
+         "operation": "3", "angle": {"expression": "360 deg"}, "axis": axis,
+         "profiles": [{"sketch": "Sketch1", "centroid_model": [x0 + 2.5, 10.0, 0.0],
+                       "area_mm2": 100.0}]}])
+    return doc, math.pi * (10.0 ** 2 - 5.0 ** 2) * 20.0, 2
+
+
+def case_revolve_sketch_line():
+    # a sketch line is recorded in sketch coordinates: the sketch's y is world -Z here
+    return revolve_case("RevolveSketchLine", 5.0, {
+        "kind": "SketchLine", "start": [0.0, 0.0, 0.0], "end": [0.0, 20.0, 0.0]})
+
+
+def case_revolve_offset_axis():
+    return revolve_case("RevolveOffsetAxis", 25.0, {
+        "kind": "ConstructionAxis", "start": [20.0, 0.0, 0.0], "end": [20.0, 0.0, 1.0]})
+
+
+def shape_of(path):
+    d, err = measure(path)
+    if err:
+        return None
+    b = d["bodies"]
+    total = sum(x["volume_mm3"] for x in b)
+    com = [sum(x["center_of_mass"][i] * x["volume_mm3"] for x in b) / total for i in range(3)]
+    lo, hi = bounds(d)
+    return [total], lo + hi, com
+
+
+def text_check(failures):
+    """Sketch text must come back the same size, in the same place and the same way up: as
+    editable words where they match Fusion's outline, else as the outline."""
+    print("\nsketch text check")
+    for label, angle, mirrored, font, editable in (
+            ("FL upright", 0, False, "Liberation Sans", True),
+            ("FL at 90 degrees", 90, False, "Liberation Sans", True),
+            ("FL at 180 degrees", 180, False, "Liberation Sans", True),
+            ("FL mirrored", 0, True, "Liberation Sans", False),
+            ("FL, font not installed", 0, False, "No Such Font", False)):
+        words = {"text": "FL", "font": "Liberation Sans", "height": 8.0, "at": [12.0, 7.0],
+                 "angle": angle}
+        with tempfile.TemporaryDirectory() as work:
+            # F and L are all straight lines, so their outline can be read back point by point
+            ref, res = os.path.join(work, "ref.json"), os.path.join(work, "res.json")
+            with open(ref, "w", encoding="utf-8") as fh:
+                json.dump({"commands": [
+                    {"command": "sketch.create", "params": {"plane": "XY", "name": "t"}},
+                    {"command": "sketch.text", "params": words},
+                    {"command": "sketch.inspect", "params": {"sketch": "t"}}]}, fh)
+            run([CLI, "run", ref, "--results", "--quiet", "--json-out", res])
+            with open(res, encoding="utf-8") as fh:
+                r = json.load(fh)
+            curves = (r["results"] if isinstance(r, dict) else r)[-1]["curves"]
+            outline = [[c["start_at"] + [0.0], c["end_at"] + [0.0]]
+                       for c in curves if c["type"] == "line" and not c["construction"]]
+            if mirrored:
+                outline = [[[24.0 - p[0], p[1], p[2]] for p in line] for line in outline]
+            direct = os.path.join(work, "direct.json")
+            with open(direct, "w", encoding="utf-8") as fh:
+                json.dump({"commands": [
+                    {"command": "sketch.create", "params": {"plane": "XY", "name": "t"}}] + [
+                    {"command": "sketch.line", "params": {"points": [a[:2], b[:2]]}}
+                    for a, b in outline] + [
+                    {"command": "sketch.finish", "params": {}},
+                    {"command": "solid.extrude", "params": {"sketch": "t", "distance": 2}}]}, fh)
+            want = shape_of(direct)
+            sk = sketch_rect(1, 1)
+            sk["curves"] = []
+            doc = design("Text", [], [
+                {"index": 0, "name": "Sketch1", "entity": "Sketch", "suppressed": False,
+                 "sketch": sk},
+                {"index": 1, "name": "Extrude1", "entity": "ExtrudeFeature", "suppressed": False,
+                 "distance": {"expression": "2 mm", "value_mm": 2.0}, "operation": "3",
+                 "profiles_unmapped": [{
+                     "type": "SketchText",
+                     "bbox_model": [want[1][:2] + [0.0], want[1][3:5] + [0.0]],
+                     "text": {"sketch": "Sketch1", "words": "FL", "font": font,
+                              # Fusion's height is not SolidCraft's: the box decides the size
+                              "height_mm": 9.5, "style": 0, "outline": outline}}]}])
+            tl, out = os.path.join(work, "t.timeline.json"), os.path.join(work, "out.json")
+            with open(tl, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh)
+            run([sys.executable, "-m", "fusion2solidcraft", "translate", tl, "-o", out])
+            got = shape_of(out)
+            with open(out, encoding="utf-8") as fh:
+                as_words = any(c["command"] == "sketch.text" for c in json.load(fh)["commands"])
+        ok = bool(got) and abs(got[0][0] - want[0][0]) / want[0][0] <= TOL and all(
+            abs(a - b) <= 0.05 for a, b in zip(got[1] + got[2], want[1] + want[2]))
+        ok = ok and as_words == editable
+        print("  {:<28} {:<11} {}".format(label, "words" if as_words else "outline",
+                                          "pass" if ok else "FAIL"))
+        if not ok:
+            failures.append(("SketchText", "{}: {} not {}".format(label, got, want)))
 
 
 def case_constrained_sketch():
@@ -254,7 +432,7 @@ def case_constrained_sketch():
 CASES = [case_rounded_plate, case_chamfered_block, case_shelled_box,
          case_parametric_rebuild, case_negative_controls,
          case_constrained_sketch, case_ring_profile, case_through_all_up,
-         case_through_all_down]
+         case_through_all_down, case_revolve_sketch_line, case_revolve_offset_axis]
 
 
 def run(cmd):
@@ -344,6 +522,10 @@ def main():
     library_gate_check(failures)
     stale_file_check(failures)
     scorecard_check(failures)
+    text_check(failures)
+    component_text_check(failures)
+    keep_edits_check(failures)
+    edit_test_check(failures)
 
     print("\n" + "=" * 78)
     if failures:

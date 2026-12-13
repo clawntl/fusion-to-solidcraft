@@ -16,10 +16,10 @@ several fixes. Expect them to move as SolidCraft's kernel changes.
 | 1 | Accept a rebuild only when it matches the original | 7 of 16 rebuilds with a body were wrong | No | Done |
 | 2 | Translate Through All extrudes | 72 | No | Done |
 | 3 | Match sketch profiles by area and centroid | Most build failures | No | Done |
-| 4 | Capture and translate sketch text | 111 | Yes | Open |
+| 4 | Capture and translate sketch text | 111 | Yes | Code done; waits for a Fusion run |
 | 5 | Merge the two translators | 38 to 79 per feature | No | Open |
 | 6 | Add the missing feature types | see below | Probably, for some | Open |
-| 7 | Offset faces with no faces; revolves about other axes | about 37 and 30 | Yes, for offset faces | Open |
+| 7 | Offset faces with no faces; revolves about other axes | about 37 and 30 | Yes, for offset faces | Axes done; faces wait for a Fusion run |
 | 8 | Rebuild assemblies | 180 | Not known | Open |
 
 ## Results of fixes 1 to 3
@@ -92,24 +92,50 @@ with 338 of 344 solids matching Fusion's volume. That run is the first scorecard
 A ring profile, Through All in both directions, and the four outcomes of the library check. The
 three shape cases fail on the translator from before these fixes.
 
+## Second round (same day)
+
+| | Before | After |
+|---|---|---|
+| Editable and matching | 40 | 42 |
+| Outputs with Fusion's volume | 338 | 338 |
+| STEP imports with a wrong volume, flagged | 0 of 3 | 3 of 3 |
+
+None lost. All 351 translated scripts are the same with the final code as in the scorecard run.
+
+- **STEP volume:** `f2s library` marks a wrong-volume STEP import `mismatch`.
+- **Edited files:** a file changed since it was written is kept, and the new output goes beside it
+  as `.rebuilt.solidcraft`. `--overwrite` replaces it.
+- **Revolve axes:** a sketch line is now read in its sketch's coordinates, and offset axes are
+  passed as `{origin, dir}`.
+- **Parameter edits:** `f2s scorecard` changes each length parameter and rebuilds.
+
+**Editable does not yet mean parametric.** Of the 42 editable designs, 33 have no length
+parameters, 6 have only parameters that drive nothing, 2 break when one changes and **1 can really
+be edited**. Sketches are drawn as fixed numbers, so `constraints.py` (or `translate --constraints`)
+has to reach the main pipeline before parameters do much.
+
 ## Open fixes
 
-### 4. Sketch text (next)
+### 4. Sketch text: run `ExtractTimeline` again
 
-`ExtractTimeline` records an extrude of sketch text as an unmapped profile (`SketchText`, 198
-picks) and never captures the words. Their sketches then have no closed profiles, which is the
-largest remaining build error (55 scripts).
+The code is in place and tested on invented data. **The extractor changes have not run inside
+Fusion.**
 
-1. In `fusion/ExtractTimeline/ExtractTimeline.py`, capture each sketch's texts: words, font,
-   style, height, position, rotation, alignment and flips. Confirm the property names against
-   Fusion's `SketchText` API. Bump `SCHEMA`.
-2. In `translate.py`, emit `sketch.text`, and point the extrude at the text.
-3. In `emit_extrude`, refuse a step whose profiles are all unmapped. It currently falls back to
-   `"all"`, which extrudes every region in the sketch.
-4. Add a golden case, then re-run `ExtractTimeline` in Fusion.
+- `ExtractTimeline` (schema 19) records each text's words, font, style, height and the outlines
+  Fusion drew (`SketchText.asCurves`), and reads offset faces with the timeline rolled back.
+- The translator uses editable `sketch.text` when it covers the same area as the outline, and
+  the outline itself when it does not (mirrored text, or a font that is not installed).
+- A text with no recorded outline is reported, not guessed: 173 steps today.
 
-A font must be installed on the machine that builds the design, and letter shapes can differ
-slightly between machines.
+1. Copy `fusion/ExtractTimeline` into Fusion, set `LIMIT` or `SELECT` to one design with text, run
+   it, and check the record has `text.outline` and no `outline_error`.
+2. Then run it on everything, and run `f2s scorecard`.
+
+Fonts seen in the corpus that were not installed here: Cooper Black, Magneto, Segoe Print, Bookman
+Old Style, Grand National, Lucida Bright, Caladea, Artifakt Element. Their texts become outlines.
+
+One text extruded opposite to its sketch normal with no flip flag set. Extrudes otherwise follow
+the normal in 470 of 471 cases. Check it after the re-run.
 
 ### 5. One translator
 
@@ -145,11 +171,8 @@ geometry with no inputs, so their designs stay STEP-only.
 
 ### 7. Offset faces and revolve axes
 
-- **Offset faces (37 designs):** no face geometry is captured. Read the faces with the timeline
-  rolled back, as is done for fillet edges.
-- **Revolve axes (about 40):** only world axes through the origin are accepted. `solid.revolve`
-  also takes `{"origin": ..., "dir": ...}`, which `axis_param` in `component.py` already
-  builds.
+- **Offset faces (37 designs):** the extractor now reads them rolled back; it waits for the run.
+- **Revolve axes:** done. 26 steps still have no axis recorded.
 
 ### 8. Assemblies
 
@@ -159,34 +182,24 @@ its occurrence transform (`component.insert_design`), then add joints (`joint.cr
 
 ## Known issues not in the eight fixes
 
-- **The library does not check STEP imports.** Three import with a wrong volume and are listed as
-  `geometry` with no warning. `f2s check-step` catches them.
+- **Three STEP files import with a wrong volume.** They are now listed as `mismatch`.
 - **Three STEP imports fail:** one times out and two fail in SolidCraft's kernel (pcurves). These
   belong upstream.
-- **Editable is checked for shape, not for editing.** A rebuild that matches is not tested by
-  changing a parameter. Volume and bounding box can also miss a feature in the wrong place.
 - **Profile `point` is converted twice.** `profile_picks` passes a centroid that is already in
   sketch space through `modelToSketchSpace`. This only affects translation without
   `solidcraft-cli`.
 - **Rotated sketches on origin planes** are emitted by plane name, ignoring their transform (one
   sketch in the corpus).
-- **`f2s library` overwrites** files of the same name in its output folder, including ones
-  edited by hand. Use a new `--out` folder or back them up first.
 - **CI does not run the golden tests**, because it has no `solidcraft-cli`.
 - **Other build errors:** edges or faces not found for fillet and offset, a cut with no body, and
   extrudes reaching past their target face. Many follow from an earlier untranslated step.
 
 ## Next steps
 
-1. Review and commit fixes 1 to 3.
-2. Done: `uv run f2s scorecard` runs every design and lists matches gained and lost since the
-   previous run.
-3. Make `f2s library` check the volume of STEP imports and keep it from overwriting edited
-   files.
-4. Change a parameter in each editable design and confirm it still builds.
-5. Do fix 4, capturing the inputs for fixes 6 and 7 in the same schema bump, so Fusion is re-run
-   once.
-6. Then fixes 5, 6, 7 and 8, re-ordered by what the scorecard shows.
+1. Review and commit the second round.
+2. Run `ExtractTimeline` on one design with text, then on all of them.
+3. Bring sketch constraints into the main pipeline, so that parameters drive the shape.
+4. Then fixes 5, 6 and 8, re-ordered by what the scorecard shows.
 
 ## How to measure a change
 

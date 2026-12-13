@@ -11,17 +11,75 @@ right before is not right now.
 
 import argparse
 import datetime
+import concurrent.futures
 import json
 import os
+import subprocess
 import sys
 
+from .solidcraft import find_cli
 from .translate import REBUILD_TOL, fusion_volumes
 
 HOME = os.path.expanduser("~")
 
 # What a design can lose. "editable": rebuilt from its timeline and matching the original.
 # "exact": the output, by whichever route, has Fusion's volume.
-MEASURES = ("editable", "exact")
+# "survives_edit": an editable design still builds when each length parameter is changed, and at
+# least one of them changes its shape.
+MEASURES = ("editable", "exact", "survives_edit")
+
+EDIT_FACTOR = 1.05  # how far each length parameter is moved, up and down
+
+
+def evaluate(cli, path, *params):
+    """What `solidcraft-cli eval` says of a design, or None if it does not build."""
+    cmd = [cli, "eval", path]
+    for p in params:
+        cmd += ["--param", p]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    except subprocess.TimeoutExpired:
+        return None
+    if r.returncode != 0 or not r.stdout.lstrip().startswith("{"):
+        return None
+    return json.loads(r.stdout)
+
+
+def edit_test(cli, path):
+    """Move each length parameter a little and rebuild.
+
+    Returns {"parameters": how many were tried, "broken": the names it failed for, "inert": the
+    names that changed nothing}.
+    """
+    base = evaluate(cli, path)
+    out = {"parameters": 0, "broken": [], "inert": []}
+    if not base:
+        return out
+
+    def volumes_of(d):
+        return [round(b["volume_mm3"], 3) for b in d.get("bodies") or []]
+
+    for p in base.get("params") or []:
+        if p.get("model") or p.get("unit") not in ("mm", "cm", "m", "in", "ft"):
+            continue
+        out["parameters"] += 1
+        moved = False
+        for factor in (EDIT_FACTOR, 1 / EDIT_FACTOR):
+            d = evaluate(cli, path, "{}=({}) * {:.6f}".format(p["name"], p["expression"], factor))
+            if not d or len(d.get("bodies") or []) != len(base.get("bodies") or []) \
+                    or not all(b.get("closed") for b in d["bodies"]):
+                out["broken"].append(p["name"])
+                break
+            moved = moved or volumes_of(d) != volumes_of(base)
+        else:
+            if not moved:
+                out["inert"].append(p["name"])
+    return out
+
+
+def survives(test):
+    """A real edit: some parameter changes the shape, and none of them breaks the build."""
+    return not test["broken"] and test["parameters"] > len(test["inert"])
 
 
 def score(library, volumes):
@@ -79,7 +137,17 @@ def main():
                      "--scripts", os.path.join(run_dir, "scripts"), "--out", library])
 
     with open(os.path.join(library, "library.json"), encoding="utf-8") as fh:
-        designs = score(json.load(fh)["designs"], fusion_volumes(args.export))
+        records = json.load(fh)["designs"]
+    designs = score(records, fusion_volumes(args.export))
+
+    print("\nchanging parameters in the editable designs ...")
+    cli = find_cli()
+    editable = [d for d, r in designs.items() if r["editable"]]
+    paths = [os.path.join(library, d + ".solidcraft") for d in editable]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for d, t in zip(editable, pool.map(lambda p: edit_test(cli, p), paths)):
+            designs[d]["edit"] = t
+            designs[d]["survives_edit"] = survives(t)
 
     card = os.path.join(run_dir, "scorecard.json")
     against = args.against or previous_card(args.runs, card)
@@ -90,6 +158,13 @@ def main():
     print("\n%d designs: %d editable and matching, %d with Fusion's volume" % (
         len(designs), sum(r["editable"] for r in designs.values()),
         sum(r["exact"] for r in designs.values())))
+    tried = [r["edit"] for r in designs.values() if "edit" in r and r["edit"]["parameters"]]
+    print("parameter edits: of %d editable designs, %d have length parameters; %d break when one "
+          "changes, %d have only parameters that drive nothing, %d can really be edited" % (
+              sum(r["editable"] for r in designs.values()), len(tried),
+              sum(bool(t["broken"]) for t in tried),
+              sum(not t["broken"] and not survives(t) for t in tried),
+              sum(survives(t) for t in tried)))
     print("scorecard: %s" % card)
     if not against:
         print("nothing earlier to compare with")

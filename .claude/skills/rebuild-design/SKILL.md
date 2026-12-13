@@ -27,8 +27,11 @@ Outputs stay under `~/cad`, never in the repository.
 5. **Check it is parametric:** `solidcraft-cli eval <file> --param NAME=EXPR` for each parameter,
    larger and smaller. Every run must succeed with closed bodies.
 
-Known traps: an outward `solid.shell` can be refused (subtract a cavity body instead); split
-bodies need names that survive a size change; fillet order can decide whether a fillet builds.
+Known traps: an outward `solid.shell` can be refused. To hollow a closed box before splitting it,
+build the outer box and use `solid.shell` inward with `body` and no faces; cutting out an inner box
+instead leaves a closed-cavity warning. Delete or suppress any tool body left unused, even a hidden
+one. Split bodies need names that survive a size change; fillet order can decide whether a fillet
+builds.
 
 Report each check with its numbers, what is approximated or left out, and which sizes are typed
 values that no parameter drives.

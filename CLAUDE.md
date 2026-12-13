@@ -25,7 +25,7 @@ uv run f2s scorecard              # measure a change against the previous run
 - **No design that matched before may stop matching.** Run the scorecard before and after.
 - **Nothing is dropped silently.** An untranslated step is reported with a reason.
 - **Do not overwrite hand-edited designs.** `convert` and `library` replace files of the same name
-  in their output folder.
+  in their output folder only with `--overwrite`; without it an edited file is kept.
 - A change to what `ExtractTimeline` records bumps `SCHEMA` and needs a new run inside Fusion.
 
 ## Skills
