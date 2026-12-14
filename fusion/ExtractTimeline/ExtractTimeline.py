@@ -29,7 +29,7 @@ SKETCH_GEOMETRY = True   # curve-by-curve sketch contents (the bulk of the outpu
 
 # Bumped whenever the captured shape changes, so re-running upgrades older files in place
 # instead of skipping them -- a resumable run should not also mean a stale one.
-SCHEMA = 19
+SCHEMA = 20
 
 # A fillet consumes the edges it rounds, so they are absent from the finished body and can only
 # be read with the model rolled back to that step. That costs a recompute per such feature, so
@@ -622,7 +622,8 @@ def describe_text(t):
     """A sketch text: what it says, how it is set, and the outlines Fusion drew for it.
 
     A text has no profile to take a point in, and neither its angle nor its flip flags fully say
-    how the letters lie, so the letters themselves are recorded, as polylines.
+    which way up it lies, so the drawn letters are recorded too. The translator only uses them
+    to choose that; with a missing font they are a substitute's and not the real size.
     """
     rec = {"words": get(t, "text"), "font": get(t, "fontName"),
            "style": get(t, "textStyle"),
@@ -1381,6 +1382,11 @@ def describe_feature(ent, index=None):
         ("angle", ("angle", "draftAngle", "angleOne")),
         ("radius", ("radius",)),
         ("thickness", ("insideThickness", "thickness")),
+        ("thickness_outside", ("outsideThickness",)),
+        ("depth", ("depth",)),
+        ("emboss_rotation", ("rotationAngle",)),
+        ("emboss_shift_x", ("horizontalDistance",)),
+        ("emboss_shift_y", ("verticalDistance",)),
     ):
         v = expr_of(ent, *names)
         if v:
@@ -1566,7 +1572,16 @@ def describe_feature(ent, index=None):
             rec["face_points_missing"] = True
             rec["face_pick_tried"] = (back or {}).get("tried") or tried
 
+    # A shell's thicknesses are often unreadable on the finished model.
+    if "Shell" in kind and not (rec.get("thickness") or rec.get("thickness_outside")):
+        back = rolled_back_to(index, lambda: {
+            "thickness": expr_of(ent, "insideThickness"),
+            "thickness_outside": expr_of(ent, "outsideThickness")}) or {}
+        rec.update((k, v) for k, v in back.items() if v)
+
     prof = get(ent, "profile")
+    if prof is None and "Emboss" in kind:
+        prof = get(ent, "profiles")
     if prof is not None:
         # The feature's OWN profile count, always -- never the number that happened to be
         # recorded. profile_picks drops any profile whose point it cannot compute, and taking
@@ -1766,13 +1781,13 @@ def describe_design(design, data_file, parts):
     try:
         for i in range(design.userParameters.count):
             p = design.userParameters.item(i)
-            doc["parameters"].append({
-                "name": p.name,
-                "expression": p.expression,
-                "unit": get(p, "unit"),
-                "value": round(p.value, 9),
-                "comment": get(p, "comment") or "",
-            })
+            rec = {"name": p.name, "expression": p.expression, "unit": get(p, "unit"),
+                   "comment": get(p, "comment") or ""}
+            # A text parameter has no number, and asking for one raises.
+            value = get(p, "value")
+            if isinstance(value, float):
+                rec["value"] = round(value, 9)
+            doc["parameters"].append(rec)
     except Exception as e:
         doc["parameters_error"] = str(e)
 
@@ -1789,12 +1804,11 @@ def describe_design(design, data_file, parts):
             name = get(p, "name")
             if not name or name in user_names:
                 continue
-            model.append({
-                "name": name,
-                "expression": get(p, "expression"),
-                "unit": get(p, "unit"),
-                "value": round(p.value, 9),
-            })
+            rec = {"name": name, "expression": get(p, "expression"), "unit": get(p, "unit")}
+            value = get(p, "value")
+            if isinstance(value, float):
+                rec["value"] = round(value, 9)
+            model.append(rec)
         doc["model_parameters"] = model
     except Exception as e:
         doc["model_parameters_error"] = str(e)

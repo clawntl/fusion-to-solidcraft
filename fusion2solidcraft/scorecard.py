@@ -86,7 +86,9 @@ def score(library, volumes):
     """Reduce library.json's records to one small record per design."""
     out = {}
     for r in library:
-        want, got = volumes.get(r["design"].lower()), r.get("volume_mm3")
+        # an approximate design has the exact import beside it
+        want = volumes.get(r["design"].lower())
+        got = r.get("exact_volume_mm3") or r.get("volume_mm3")
         out[r["design"]] = {
             "route": r["route"],
             "editable": r["route"] == "parametric",
@@ -158,6 +160,8 @@ def main():
     print("\n%d designs: %d editable and matching, %d with Fusion's volume" % (
         len(designs), sum(r["editable"] for r in designs.values()),
         sum(r["exact"] for r in designs.values())))
+    print("%d more are editable with their text approximated" % sum(
+        r["route"] == "approximate" for r in designs.values()))
     tried = [r["edit"] for r in designs.values() if "edit" in r and r["edit"]["parameters"]]
     print("parameter edits: of %d editable designs, %d have length parameters; %d break when one "
           "changes, %d have only parameters that drive nothing, %d can really be edited" % (

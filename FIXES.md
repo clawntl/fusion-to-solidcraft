@@ -16,7 +16,7 @@ several fixes. Expect them to move as SolidCraft's kernel changes.
 | 1 | Accept a rebuild only when it matches the original | 7 of 16 rebuilds with a body were wrong | No | Done |
 | 2 | Translate Through All extrudes | 72 | No | Done |
 | 3 | Match sketch profiles by area and centroid | Most build failures | No | Done |
-| 4 | Capture and translate sketch text | 111 | Yes | Code done; waits for a Fusion run |
+| 4 | Capture and translate sketch text | 111 | Yes | Capture proven on 3 designs; emboss waits for a run |
 | 5 | Merge the two translators | 38 to 79 per feature | No | Open |
 | 6 | Add the missing feature types | see below | Probably, for some | Open |
 | 7 | Offset faces with no faces; revolves about other axes | about 37 and 30 | Yes, for offset faces | Axes done; faces wait for a Fusion run |
@@ -116,23 +116,30 @@ has to reach the main pipeline before parameters do much.
 
 ## Open fixes
 
-### 4. Sketch text: run `ExtractTimeline` again
+### 4. Sketch text and emboss: words and size, not exact letters
 
-The code is in place and tested on invented data. **The extractor changes have not run inside
-Fusion.**
+Full scorecard after this change: 42 editable and matching and 338 with Fusion's volume, both
+unchanged with none lost, plus 3 `approximate`.
 
-- `ExtractTimeline` (schema 19) records each text's words, font, style, height and the outlines
-  Fusion drew (`SketchText.asCurves`), and reads offset faces with the timeline rolled back.
-- The translator uses editable `sketch.text` when it covers the same area as the outline, and
-  the outline itself when it does not (mirrored text, or a font that is not installed).
-- A text with no recorded outline is reported, not guessed: 173 steps today.
+Text becomes editable `sketch.text`. It uses Fusion's font where it is available, else Arial, and
+fills the box the letters filled. Anything approximated is a warning in the coverage file, the
+library record and the sketch's name. The library calls such a design `approximate` when bodies and
+box still match and no solid step is missing, and writes the exact STEP import beside it.
 
-1. Copy `fusion/ExtractTimeline` into Fusion, set `LIMIT` or `SELECT` to one design with text, run
-   it, and check the record has `text.outline` and no `outline_error`.
-2. Then run it on everything, and run `f2s scorecard`.
+Why exact letters are not attempted:
+
+- With a font that Fusion no longer has, it reports the text in a substitute at about 72% of the
+  size, although the solid it built is right. Sizes therefore come from the built bodies where the
+  text made new ones.
+- Bold text is reported in the regular weight.
+- Where a text joins or cuts an existing body, or shares a step with other profiles, only the
+  text box is available. With a missing font its size is wrong; the warning says so.
+
+The recorded outline is used only to choose which way up the words go. Emboss and outward shell
+need a timeline at schema 20, **not yet run inside Fusion**.
 
 Fonts seen in the corpus that were not installed here: Cooper Black, Magneto, Segoe Print, Bookman
-Old Style, Grand National, Lucida Bright, Caladea, Artifakt Element. Their texts become outlines.
+Old Style, Grand National, Lucida Bright, Caladea, Artifakt Element. Their texts are drawn in Arial, with a warning.
 
 One text extruded opposite to its sketch normal with no flip flag set. Extrudes otherwise follow
 the normal in 470 of 471 cases. Check it after the re-run.
@@ -194,10 +201,15 @@ its occurrence transform (`component.insert_design`), then add joints (`joint.cr
 - **Other build errors:** edges or faces not found for fillet and offset, a cut with no body, and
   extrudes reaching past their target face. Many follow from an earlier untranslated step.
 
+## Found, not fixed
+
+- An extrude of **faces** (no sketch profile, `face_points` recorded) is written as an extrude of
+  "all" profiles and counted as translated. It should be translated properly or reported.
+
 ## Next steps
 
 1. Review and commit the second round.
-2. Run `ExtractTimeline` on one design with text, then on all of them.
+2. Re-run `ExtractTimeline` (schema 20) on a design with an emboss, then on all of them.
 3. Bring sketch constraints into the main pipeline, so that parameters drive the shape.
 4. Then fixes 5, 6 and 8, re-ordered by what the scorecard shows.
 

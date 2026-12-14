@@ -420,12 +420,63 @@ def text_picks(step):
     return [u for u in texts if u.get("text")], sum(1 for u in texts if not u.get("text"))
 
 
+def text_targets(step, ctx, params, texts):
+    """Where each text of an extrude belongs: ({id(text): (box, built volume)}).
+
+    Letters that made new bodies are sized by those bodies, which are right even when Fusion
+    reports the text in a substitute font, and they say which way the extrude went. Otherwise
+    the text's own box is all there is.
+    """
+    out = {id(u): (u.get("bbox_model"), None) for u in texts}
+    new = ctx.get("new_bodies")
+    sketches = {u["text"].get("sketch") for u in texts}
+    if not new or step.get("profiles") or params.get("operation") != "new" or len(sketches) != 1:
+        return out
+    plane = (ctx.get("planes") or {}).get(sketches.pop())
+    frame = plane if isinstance(plane, dict) else PLANE_FRAMES.get(plane)
+    if not frame:
+        return out
+    o, x, y = frame["origin"], frame["x_dir"], frame["y_dir"]
+    n = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]
+    corners = [(b[i][0], b[j][1], b[k][2]) for b in (body["bbox"] for body in new)
+               for i in (0, 1) for j in (0, 1) for k in (0, 1)]
+    local = [[sum((p[i] - o[i]) * a[i] for i in range(3)) for p in corners] for a in (x, y, n)]
+    if "distance" in params and "direction" not in params \
+            and not str(params["distance"]).startswith("-") and max(local[2]) <= 1e-3:
+        params["direction"] = "negative"
+
+    lo, hi = [min(local[0]), min(local[1])], [max(local[0]), max(local[1])]
+    volumes = [body.get("volume_mm3") for body in new]
+    built = None if None in volumes else sum(volumes) / len(texts)
+    if len(texts) == 1:
+        out[id(texts[0])] = ([lo, hi], built)
+        return out
+    # Several texts: keep where they sit against each other, scaled to what was built.
+    drawn = [_extent(u["text"].get("outline")) or u.get("bbox_model") for u in texts]
+    if None in drawn:
+        return out
+    a = [min(b[0][i] for b in drawn) for i in (0, 1)]
+    k = [(hi[i] - lo[i]) / (max(b[1][i] for b in drawn) - a[i]) for i in (0, 1)]
+    for u, b in zip(texts, drawn):
+        out[id(u)] = ([[lo[i] + (b[j][i] - a[i]) * k[i] for i in (0, 1)] for j in (0, 1)], built)
+    return out
+
+
+def _extent(outline):
+    pts = [p for line in outline or [] for p in line]
+    if not pts:
+        return None
+    return [[min(p[i] for p in pts) for i in (0, 1)], [max(p[i] for p in pts) for i in (0, 1)]]
+
+
 def emit_text_extrude(step, out, ctx, params, texts):
     """Extrude sketch text: the words go into a sketch of their own, so that extruding all of it
     takes the letters and nothing else."""
     by_sketch = {}
     for u in texts:
         by_sketch.setdefault(u["text"].get("sketch"), []).append(u)
+    targets = text_targets(step, ctx, params, texts)
+    depth = (step.get("distance") or step.get("depth") or {}).get("value_mm")
     for sketch, group in by_sketch.items():
         plane = (ctx.get("planes") or {}).get(sketch)
         if plane is None:
@@ -434,8 +485,9 @@ def emit_text_extrude(step, out, ctx, params, texts):
         name = "{}{} text [{}]".format(ctx.get("sketch_prefix", ""), sketch, ctx["text_seq"])
         out.append({"command": "sketch.create", "params": {"plane": plane, "name": name}})
         for u in group:
-            out.append({"command": "sketch.text",
-                        "params": {"_fusion_text": dict(u["text"], box=u.get("bbox_model"))}})
+            box, built = targets[id(u)]
+            out.append({"command": "sketch.text", "params": {"_fusion_text": dict(
+                u["text"], box=box, built=built, depth=abs(depth) if depth else None)}})
         out.append({"command": "sketch.finish", "params": {}})
         p = {k: v for k, v in params.items() if k not in ("profiles", "sketch")}
         out.append({"command": "solid.extrude", "params": dict(p, sketch=name)})
@@ -491,6 +543,46 @@ def emit_extrude(step, out, ctx):
     return {"texts_not_built": lost} if lost else {}
 
 
+def emit_emboss(step, out, ctx):
+    """Text embossed into or out of a flat face: the letters, extruded from that face."""
+    texts, lost = text_picks(step)
+    if not texts or lost or step.get("profiles"):
+        raise Skip("only an emboss of recorded sketch text is translated")
+    depth = step.get("depth") or {}
+    mm = depth.get("value_mm")
+    if not mm:
+        raise Skip("no emboss depth")
+    for key in ("emboss_rotation", "emboss_shift_x", "emboss_shift_y"):
+        if abs((step.get(key) or {}).get("value_mm") or 0.0) > 1e-9:
+            raise Skip("emboss is moved or turned on its face")
+    faces = step.get("face_points") or []
+    sketches = {u["text"].get("sketch") for u in texts}
+    if len(faces) != 1 or len(sketches) != 1:
+        raise Skip("emboss on several faces or sketches")
+    plane = (ctx.get("planes") or {}).get(sketches.pop())
+    frame = plane if isinstance(plane, dict) else PLANE_FRAMES.get(plane)
+    if not frame:
+        raise Skip("the text's sketch was not translated")
+    x, y, o = frame["x_dir"], frame["y_dir"], frame["origin"]
+    n = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]]
+    if abs(sum((faces[0][i] - o[i]) * n[i] for i in range(3))) > 1e-3:
+        raise Skip("the face is not the plane of the text: curved or offset emboss")
+    # A sketch on a face looks out of the body; check against the body's box where recorded.
+    outward = 1
+    boxes = [b["bbox"] for b in step.get("bodies_after") or [] if b.get("bbox")]
+    if len(boxes) == 1:
+        lo, hi = boxes[0]
+        if sum(((lo[i] + hi[i]) / 2.0 - o[i]) * n[i] for i in range(3)) > 0:
+            outward = -1
+    into = mm < 0
+    size = depth.get("expression") or "{} mm".format(mm)
+    params = {"distance": "-({})".format(size) if into else size,
+              "operation": "cut" if into else "join",
+              "direction": "positive" if (outward > 0) != into else "negative"}
+    emit_text_extrude(step, out, ctx, params, texts)
+    return {"embossed": len(texts)}
+
+
 def _sets_of(step, size_keys):
     """One record per edge set. A single Fusion fillet can round groups to different radii, so
     each set becomes its own command rather than being flattened to one size."""
@@ -540,11 +632,18 @@ def emit_chamfer(step, out, ctx):
 
 def emit_shell(step, out, ctx):
     pts = step.get("face_points") or []
-    t = expr(step.get("thickness"))
+    inside, outside = expr(step.get("thickness")), expr(step.get("thickness_outside"))
+    if inside and outside and (step.get("thickness") or {}).get("value_mm") \
+            and (step.get("thickness_outside") or {}).get("value_mm"):
+        raise Skip("shell grows both inward and outward")
+    if outside and (step.get("thickness_outside") or {}).get("value_mm"):
+        t, direction = outside, "outside"
+    else:
+        t, direction = inside, "inside"
     if not t:
         raise Skip("no thickness expression")
     out.append({"command": "solid.shell", "params": {"faces": pts, "thickness": t,
-                                                     "direction": "inside"}})
+                                                     "direction": direction}})
     return {"faces": len(pts)}
 
 
@@ -690,6 +789,7 @@ HANDLERS = {
     "FilletFeature": emit_fillet,
     "ChamferFeature": emit_chamfer,
     "ShellFeature": emit_shell,
+    "EmbossFeature": emit_emboss,
     "DraftFeature": emit_draft,
     "RevolveFeature": emit_revolve,
     "OffsetFacesFeature": emit_offset_faces,
@@ -819,128 +919,166 @@ def measure_letters(cli, draw, mask=None):
             [max(b["bbox"]["max"][i] for b in bodies) for i in (0, 1)], area)
 
 
-def outline_in_sketch(outline, box, plane):
-    """The recorded outline in sketch coordinates, checked against the text's own box.
-
-    Fusion's curves may come in sketch or in model space; whichever reading fills the box is
-    the right one. Returns None if neither does.
-    """
-    frame = plane if isinstance(plane, dict) else PLANE_FRAMES.get(plane)
-    o, x, y = frame["origin"], frame["x_dir"], frame["y_dir"]
-    readings = [[[[p[0], p[1]] for p in line] for line in outline],
-                [[[sum((p[i] - o[i]) * a[i] for i in range(3)) for a in (x, y)] for p in line]
-                 for line in outline]]
-    for lines in readings:
-        pts = [p for line in lines for p in line]
-        lo = [min(p[i] for p in pts) for i in (0, 1)]
-        hi = [max(p[i] for p in pts) for i in (0, 1)]
-        if all(abs(lo[i] - box[0][i]) <= 0.5 and abs(hi[i] - box[1][i]) <= 0.5 for i in (0, 1)):
-            return [[[round(v, 6) for v in p] for p in line] for line in lines]
-    return None
-
-
 def outline_commands(lines):
     out = []
     for line in lines:
-        pts = [p for i, p in enumerate(line) if not i or p != line[i - 1]]
+        pts = [p[:2] for i, p in enumerate(line) if not i or p != line[i - 1]]
         out += [{"command": "sketch.line", "params": {"points": [a, b]}}
-                for a, b in zip(pts, pts[1:])]
+                for a, b in zip(pts, pts[1:]) if a != b]
     return out
 
 
-def editable_text(cli, t, lines, want):
-    """`sketch.text` parameters that reproduce the outline, or None.
+FALLBACK_FONT = "Arial"
 
-    Fusion's text height is not the capital height SolidCraft takes, and the two differ by a
-    factor that depends on the font, so the size comes from the box. Each quarter turn is tried,
-    and accepted only if the letters cover the same area as the outline: an upside-down or mirrored
-    word can have the right size and centre and still be wrong.
-    """
-    (x0, y0), (x1, y1), area = want
-    mask = outline_commands(lines)
-    style = int(t.get("style") or 0)
-    words = {"text": t["words"], "font": t["font"], "height": t["height_mm"], "at": [0, 0]}
+
+def text_fonts(t):
+    """Fonts to try for a Fusion text, best first, each with what using it loses."""
+    name, style = t.get("font") or "", int(t.get("style") or 0)
+    face = {}
     if style & 1:
-        words["bold"] = True
+        face["bold"] = True
     if style & 2:
-        words["italic"] = True
-    try:
-        lo, hi, _a = measure_letters(cli, [{"command": "sketch.text", "params": words}])
-    except Skip:
-        return None   # the font or its face is not installed here
-    gaps = len(t["words"]) - 1
-    for quarter in range(4):
-        across, up = (x1 - x0, y1 - y0) if quarter % 2 == 0 else (y1 - y0, x1 - x0)
-        scale = up / (hi[1] - lo[1])
-        width = (hi[0] - lo[0]) * scale
-        spacing = (across - width) / gaps if gaps > 0 else 0.0
-        if abs(spacing) * gaps <= 0.003 * across:
-            spacing = 0.0
-        width += spacing * gaps
-        if abs(width - across) > 0.02 * across:
-            continue
-        cx, cy = lo[0] * scale + width / 2.0, (lo[1] + hi[1]) * scale / 2.0
-        cos, sin = ((1, 0), (0, 1), (-1, 0), (0, -1))[quarter]
-        trial = dict(words, height=round(t["height_mm"] * scale, 6),
-                     at=[round((x0 + x1) / 2.0 - (cos * cx - sin * cy), 6),
-                         round((y0 + y1) / 2.0 - (sin * cx + cos * cy), 6)])
-        if spacing:
-            trial["letter_spacing"] = round(spacing, 6)
-        if quarter:
-            trial["angle"] = 90 * quarter
-        draw = [{"command": "sketch.text", "params": trial}]
+        face["italic"] = True
+    yield dict(face, font=name), None
+    if face:
+        yield {"font": name}, "no bold or italic face for {} here: regular used".format(name)
+    note = "font {} is not available here: {} used".format(name, FALLBACK_FONT)
+    heavy = {"bold": True} if style & 1 or "black" in name.lower() else {}
+    yield dict(heavy, font=FALLBACK_FONT), note
+    yield {}, "font {} is not available here: the default font used".format(name)
+
+
+def place_text(words, measured, box, quarter):
+    """`words`, measured as `measured` = (low, high), sized and turned to fill `box`."""
+    (lo, hi), ((x0, y0), (x1, y1)) = measured, ([box[0][0], box[0][1]], [box[1][0], box[1][1]])
+    across, up = (x1 - x0, y1 - y0) if quarter % 2 == 0 else (y1 - y0, x1 - x0)
+    scale = up / (hi[1] - lo[1])
+    height, width = words["height"] * scale, (hi[0] - lo[0]) * scale
+    gaps = len(words["text"]) - 1
+    spacing = max((across - width) / gaps, -0.25 * height) if gaps > 0 else 0.0
+    if abs(spacing) * gaps <= 0.003 * across:
+        spacing = 0.0
+    width += spacing * gaps
+    cx, cy = lo[0] * scale + width / 2.0, (lo[1] + hi[1]) * scale / 2.0
+    cos, sin = ((1, 0), (0, 1), (-1, 0), (0, -1))[quarter]
+    out = dict(words, height=round(height, 6),
+               at=[round((x0 + x1) / 2.0 - (cos * cx - sin * cy), 6),
+                   round((y0 + y1) / 2.0 - (sin * cx + cos * cy), 6)])
+    if spacing:
+        out["letter_spacing"] = round(spacing, 6)
+    if quarter:
+        out["angle"] = 90 * quarter
+    return out
+
+
+def fit_text(cli, t):
+    """Editable `sketch.text` for one Fusion text: (params, warnings, volume it stands for).
+
+    Same font where it can be had, a plain one otherwise, in the box the letters filled. The
+    words and size are what matter; anything approximated is said.
+    """
+    box = t.get("box")
+    if not box or not (t.get("words") or "").strip():
+        raise Skip("sketch text has no words or no box")
+    for face, note in text_fonts(t):
+        words = dict(face, text=t["words"].strip(), height=t.get("height_mm") or 10.0, at=[0, 0])
         try:
-            if abs(measure_letters(cli, draw)[2] - area) > 0.02 * area:
+            lo, hi, _a = measure_letters(cli, [{"command": "sketch.text", "params": words}])
+        except Skip as e:
+            failed = e
+            continue
+        break
+    else:
+        raise failed
+    warnings = [note] if note else []
+    if t.get("flip_horizontal") or t.get("flip_vertical"):
+        warnings.append("mirrored in Fusion, not mirrored here")
+
+    # Which way up: the quarter turn that best covers the letters Fusion drew.
+    quarter, outline = 0, [line for line in t.get("outline") or [] if len(line) > 1]
+    if outline:
+        drawn = outline_commands(outline)
+        area = measure_letters(cli, drawn)[2]
+        best = 0.0
+        frame = _extent(outline)
+        for q in range(4):
+            trial = place_text(words, (lo, hi), frame, q)
+            # A turn the word cannot fill without letters piling up is not the way it lies.
+            (x0, y0), (x1, y1) = frame
+            across, up = (x1 - x0, y1 - y0) if q % 2 == 0 else (y1 - y0, x1 - x0)
+            width = (hi[0] - lo[0]) * up / (hi[1] - lo[1]) \
+                + trial.get("letter_spacing", 0.0) * (len(words["text"]) - 1)
+            if len(words["text"]) > 1 and width > 1.25 * across:
                 continue
-            if measure_letters(cli, draw, mask)[2] >= 0.97 * area:
-                return trial
-        except Skip:
-            continue   # nothing in common
-    return None
+            draw = [{"command": "sketch.text", "params": trial}]
+            try:
+                own = measure_letters(cli, draw)[2]
+                both = measure_letters(cli, draw, drawn)[2]
+            except Skip:
+                continue   # nothing in common
+            # shared over combined: extra letters count against a turn as much as missing ones
+            score = both / (area + own - both)
+            if score > best:
+                quarter, best = q, score
+            if best >= 0.95:
+                break
+        if not note and best < 0.85:
+            warnings.append("letters do not line up with Fusion's: check for mirrored or turned text")
+    else:
+        warnings.append("which way up was not recorded: check it")
 
-
-def fit_text(cli, t, plane):
-    """The sketch commands for one Fusion text: editable words if they match, else its outline."""
-    outline = [line for line in t.get("outline") or [] if len(line) > 1]
-    if not outline or not t.get("box"):
-        raise Skip("sketch text has no recorded outline: re-run ExtractTimeline")
-    lines = outline_in_sketch(outline, t["box"], plane)
-    if lines is None:
-        raise Skip("the text's outline does not fill its box")
-    drawn = outline_commands(lines)
-    words = editable_text(cli, t, lines, measure_letters(cli, drawn))
-    return [{"command": "sketch.text", "params": words}] if words else drawn
+    if note and "not available" in note and not t.get("built"):
+        warnings.append("size is from Fusion's text box, which is unreliable for a missing font")
+    params = place_text(words, (lo, hi), box, quarter)
+    area = measure_letters(cli, [{"command": "sketch.text", "params": params}])[2]
+    built, depth = t.get("built"), t.get("depth")
+    drawn_volume = area * depth if depth else 0.0
+    if built and depth and abs(drawn_volume - built) > 0.03 * built:
+        warnings.append("letters hold {:.0%} of the volume Fusion built".format(drawn_volume / built))
+    return params, warnings, built or drawn_volume
 
 
 def draw_texts(cli, cmds):
-    """The commands with each text placeholder replaced by what draws it."""
-    out, plane = [], None
+    """The commands with each text placeholder filled in: (commands, warnings, text volume).
+
+    Sketches holding an approximated text are renamed to say so.
+    """
+    out, warnings, volume, renamed, sketch = [], [], 0.0, {}, None
     for c in cmds:
         if c["command"] == "sketch.create":
-            plane = c["params"]["plane"]
+            sketch = c["params"]
         if "_fusion_text" not in c.get("params", {}):
             out.append(c)
             continue
         if not cli:
             raise Skip("sketch text needs solidcraft-cli to size it")
-        out += fit_text(cli, c["params"]["_fusion_text"], plane)
-    return out
+        params, notes, mm3 = fit_text(cli, c["params"]["_fusion_text"])
+        out.append({"command": "sketch.text", "params": params})
+        if notes:
+            warnings += [n for n in notes if n not in warnings]
+            volume += mm3
+            renamed[sketch["name"]] = sketch["name"] + " (approximated)"
+    for c in out:
+        key = {"sketch.create": "name", "solid.extrude": "sketch"}.get(c["command"])
+        if key and c["params"].get(key) in renamed:
+            c["params"] = dict(c["params"], **{key: renamed[c["params"][key]]})
+    return out, warnings, volume
 
 
 def resolve_texts(cli, cmds, spans):
-    """Replace each text placeholder with the commands that draw it.
+    """Replace each text placeholder with the words that draw it.
 
-    Returns (commands, spans). A feature whose text cannot be drawn is dropped and reported.
+    Returns (commands, spans). A feature whose text cannot be drawn is dropped and reported, and
+    one drawn only approximately says how.
     """
     out, moved, at = [], [], 0
     for rec, start, end in spans:
         out += cmds[at:start]
         first, at = len(out), end
         try:
-            drawn = draw_texts(cli, cmds[start:end])
-            if any("_fusion_text" in c.get("params", {}) for c in cmds[start:end]) \
-                    and any(c["command"] == "sketch.line" for c in drawn):
-                rec["text_as_outline"] = True
+            drawn, warnings, volume = draw_texts(cli, cmds[start:end])
+            if warnings:
+                rec.update(text_approximated=warnings, text_volume=volume)
             out += drawn
         except Skip as e:
             rec.update(status="untranslated", reason=str(e))
@@ -1070,15 +1208,22 @@ def translate(doc, with_constraints=False, cli=None):
         prm = {"name": p["name"], "expression": expression}
         if p.get("unit"):
             prm["unit"] = p["unit"]
+        if (p.get("unit") or "").lower() == "text":
+            prm.update(unit="text", expression=p["expression"].strip().strip("'\""))
         if p.get("comment"):
             prm["comment"] = p["comment"]
         if used:
             substituted[p["name"]] = used
         cmds.append({"command": "parameters.add", "params": prm})
 
+    seen_bodies = set()
     for step in doc.get("timeline", []):
         kind = step.get("entity") or "unknown"
         rec = {"index": step.get("index"), "name": step.get("name"), "entity": kind}
+        after = step.get("bodies_after") or []
+        ctx["new_bodies"] = [b for b in after
+                             if b.get("bbox") and b.get("name") not in seen_bodies]
+        seen_bodies.update(b.get("name") for b in after)
 
         if step.get("suppressed"):
             rec.update(status="skipped", reason="suppressed in Fusion")
@@ -1333,6 +1478,10 @@ def main():
         if s["status"] != "translated":
             print("  {} #{} {} - {}".format(s["status"], s["index"], s["entity"],
                                             s.get("reason", "")[:90]))
+    for s in r["steps"]:
+        if s.get("text_approximated"):
+            print("  WARNING #{} text approximated - {}".format(
+                s["index"], "; ".join(s["text_approximated"])))
     if args.verify:
         print("verify:", json.dumps(r.get("verify")))
     print("script: {}".format(out_path))

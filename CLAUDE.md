@@ -19,7 +19,9 @@ uv run f2s scorecard              # measure a change against the previous run
 - **Design data stays out of git.** Timelines, scripts, reports, scorecards and renders contain
   real designs. Do not put design names in code, tests, docs or commit messages either.
 - **Check against Fusion's numbers, not "it built".** A rebuild is correct when its volume and
-  bounding box match the original.
+  bounding box match the original. The one exception is approximated text (another font or
+  weight): the library labels it `approximate`, never `parametric`, and keeps the exact STEP import
+  beside it.
 - **A fix needs a golden case that fails without it.** Use invented shapes with volumes known in
   closed form.
 - **No design that matched before may stop matching.** Run the scorecard before and after.

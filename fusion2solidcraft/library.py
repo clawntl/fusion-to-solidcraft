@@ -14,6 +14,9 @@ Routes, in order of preference:
               so changing a dimension still rebuilds the part
   geometry    no usable timeline, or the rebuild failed or did not match; the STEP export is
               imported instead, which is exact but frozen
+  approximate the rebuild is editable and the rest of the part checks out, but its text is in
+              another font or weight, so the volume differs. The exact STEP import is written
+              beside it as <name>.exact.solidcraft. Check the text before printing
   unverified  the rebuild built, but there is no Fusion measurement or STEP to check it against
   mismatch    what was written differs from Fusion: a rebuild with no STEP to fall back on, or a
               STEP import with the wrong volume
@@ -43,6 +46,11 @@ from .translate import REBUILD_TOL, fusion_volumes
 HOME = os.path.expanduser("~")
 
 BOX_TOL = 0.1  # mm; boxes of curved faces can differ a little between two builds of one shape
+TEXT_BOX_TOL = 0.5  # mm; another font does not reach quite the same edges
+
+# Steps that leave no solid behind, so not translating one cannot hide a missing feature.
+NO_SOLID = ("Sketch", "Snapshot", "Occurrence", "AsBuiltJoint", "Joint", "ConstructionPlane",
+            "ConstructionAxis", "ConstructionPoint")
 
 
 def run_cli(cli, args, timeout=600):
@@ -127,6 +135,35 @@ def check_rebuild(rebuilt, reference, want_volume):
     return "match", ""
 
 
+def text_report(script):
+    """What the translator approximated: (warnings, volume of that text, a solid step left out)."""
+    try:
+        with open(os.path.splitext(script)[0] + ".coverage.json", encoding="utf-8") as fh:
+            steps = json.load(fh)["steps"]
+    except (OSError, ValueError, KeyError):
+        return [], 0.0, False
+    warnings, volume, missing = [], 0.0, False
+    for s in steps:
+        warnings += [w for w in s.get("text_approximated") or [] if w not in warnings]
+        volume += s.get("text_volume") or 0.0
+        if s["status"] not in ("translated", "skipped") and s.get("entity") not in NO_SOLID:
+            missing = True
+    return warnings, volume, missing
+
+
+def approximate_ok(rebuilt, reference, want_volume, text_volume):
+    """Is everything but the lettering right? Same bodies, same box, and no more volume astray
+    than half the text, so that missing text or a missing feature of any size is not let through.
+    """
+    want = want_volume or ((reference or {}).get("total") or {}).get("volume_mm3")
+    a, b = bounds(rebuilt), bounds(reference or {})
+    if not (want and a and b) or rebuilt.get("body_count") != reference.get("body_count"):
+        return False
+    if max(abs(a[k][i] - b[k][i]) for k in (0, 1) for i in range(3)) > TEXT_BOX_TOL:
+        return False
+    return abs((rebuilt.get("total") or {}).get("volume_mm3", 0.0) - want) <= 0.5 * text_volume
+
+
 def untranslated_steps(script):
     """How many timeline steps the translator left out, from the coverage file beside a script."""
     try:
@@ -155,12 +192,28 @@ def is_ours(path, previous, built_at):
     return built_at is not None and os.path.getmtime(path) <= built_at + 1
 
 
+def keep_exact(built, final, rec, previous, built_at, overwrite):
+    """Put the STEP import that goes with an approximate design beside it, edits left alone."""
+    os.makedirs(os.path.dirname(final) or ".", exist_ok=True)
+    mine = {"sha256": previous["exact_sha256"]} if (previous or {}).get("exact_sha256") else None
+    if overwrite or not os.path.exists(final) or (mine and is_ours(final, mine, built_at)):
+        shutil.move(built, final)
+        rec["exact_sha256"] = file_hash(final)
+    else:
+        rec.pop("exact_volume_mm3", None)
+        rec["notes"].append("kept the existing " + os.path.basename(final))
+
+
 def build_one(cli, rel, script, step, out_root, timeline_json=None, want_volume=None,
               previous=None, built_at=None, overwrite=False):
     """Build one design aside, then put it in place without destroying anyone's edits."""
     final = os.path.join(out_root, rel + ".solidcraft")
     with tempfile.TemporaryDirectory() as work:
         rec, built = _build(cli, rel, script, step, work, timeline_json, want_volume)
+        exact = rec.pop("exact_built", None)
+        if exact:
+            keep_exact(exact, final[: -len(".solidcraft")] + ".exact.solidcraft", rec, previous,
+                       built_at, overwrite)
         if not built:
             if os.path.exists(final):
                 rec["notes"].append("an older file is still there; it was not written by this run")
@@ -207,6 +260,18 @@ def _build(cli, rel, script, step, out_root, timeline_json=None, want_volume=Non
                         if ref and not ref.get("body_count"):
                             ref = None
                     verdict, why = check_rebuild(d, ref, want_volume)
+                    warnings, letters, missing = text_report(script)
+                    if verdict == "mismatch" and warnings and not missing \
+                            and approximate_ok(d, ref, want_volume, letters):
+                        verdict = "approximate"
+                        exact = dest[: -len(".solidcraft")] + ".exact.solidcraft"
+                        code, _o, _e = run_cli(cli, ["run", "--in", os.path.abspath(step), "--quiet",
+                                                     "--save", os.path.abspath(exact)])
+                        got = measure(cli, exact)[0] if code == 0 and os.path.exists(exact) else None
+                        if got:
+                            rec["exact_built"] = exact
+                            rec["exact_volume_mm3"] = (got.get("total") or {}).get("volume_mm3")
+                    rec["notes"] += ["text approximated: " + w for w in warnings]
                     if verdict != "mismatch" or ref is None:
                         rec["route"] = "parametric" if verdict == "match" else verdict
                         if why:
@@ -347,12 +412,13 @@ def main():
             rec, _dest = fut.result()
             results.append(rec)
             mark = {"parametric": "timeline", "partial": "PARTIAL ", "sketches": "sketches",
-                    "assembly": "assembly", "geometry": "geometry",
+                    "assembly": "assembly", "geometry": "geometry", "approximate": "APPROX",
                     "unverified": "UNCHECKED", "mismatch": "MISMATCH",
                     "none": "  --    "}[rec["route"]]
             print("  %-10s %-54s %s" % (mark, rec["design"][:54],
                                         "; ".join(rec["notes"])[:50]
-                                        if rec["route"] in ("none", "partial", "mismatch") else ""))
+                                        if rec["route"] in ("none", "partial", "mismatch",
+                                                            "approximate") else ""))
 
     if args.only:
         done = {r["design"] for r in results}
@@ -362,11 +428,12 @@ def main():
         json.dump({"count": len(results), "designs": results}, fh, indent=2)
 
     n = {"parametric": 0, "partial": 0, "sketches": 0, "assembly": 0,
-         "geometry": 0, "unverified": 0, "mismatch": 0, "none": 0}
+         "geometry": 0, "approximate": 0, "unverified": 0, "mismatch": 0, "none": 0}
     for r in results:
         n[r["route"]] += 1
     print("\n%d designs" % len(results))
     print("  %3d solid, with timeline intact (editable) and matching the original" % n["parametric"])
+    print("  %3d editable with TEXT APPROXIMATED: check the text before printing" % n["approximate"])
     print("  %3d rebuilt but UNCHECKED: no Fusion measurement or STEP" % n["unverified"])
     print("  %3d MISMATCH: the file differs from Fusion's volume" % n["mismatch"])
     print("  %3d sketch-only designs, fully migrated" % n["sketches"])

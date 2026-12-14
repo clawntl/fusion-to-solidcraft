@@ -243,7 +243,7 @@ class Builder:
                     t2sc.emit_extrude(st, out, self.ctx)
                     out[-1]["params"]["_box_distance"] = True
                 if t2sc.text_picks(step)[0]:
-                    drawn = t2sc.draw_texts(CLI, out)
+                    drawn = t2sc.draw_texts(CLI, out)[0]
                     for c in drawn:
                         if c["command"] == "solid.extrude":
                             c["params"] = self.resolve(c["params"])

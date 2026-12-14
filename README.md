@@ -177,6 +177,10 @@ used. A rebuild with nothing to compare against is marked `unverified`. A file t
 Fusion's volume anyway (a rebuild with no STEP to use instead, or a STEP that imports wrongly) is
 marked `mismatch`.
 
+A design whose text could only be approximated, and which otherwise matches (same bodies and box,
+every solid step translated), is `approximate`: editable, listed with what was changed, with the
+exact STEP import beside it as `<name>.exact.solidcraft`. **Check its text before printing.**
+
 `f2s scorecard` also moves each length parameter of every editable design up and down by 5% and
 reports the ones that no longer build.
 
@@ -195,9 +199,10 @@ need Fusion.
 
 - **Translated:** sketches, extrude (including Through All; its direction is read from the faces
   it left), revolve (including about sketch lines and offset axes), sketch text, fillet, chamfer,
-  shell, draft, offset faces. Sketch text becomes editable SolidCraft text when that reproduces
-  the outline Fusion drew, and the outline itself when it does not (a mirrored text, or a font that
-  is not installed). It needs a timeline at schema 19. Sketch profiles are matched by
+  shell, draft, offset faces. Sketch text becomes editable SolidCraft text: Fusion's words, in its
+  font or else Arial, filling the box the letters filled. It is not a letter-for-letter copy, and
+  anything approximated is a warning. Text embossed on a flat face, and outward shells, are
+  translated too; these two need a timeline at schema 20. Sketch profiles are matched by
   area and centroid against what SolidCraft finds, so translating needs `solidcraft-cli`; without
   it they are picked by a single point, which is often wrong.
   Sketch constraints and dimensions only with `--constraints`, best effort and unchecked; use

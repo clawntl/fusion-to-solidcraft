@@ -23,9 +23,10 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 from fusion2solidcraft.component import Builder  # noqa: E402
-from fusion2solidcraft.library import bounds, build_one, check_rebuild  # noqa: E402
+from fusion2solidcraft.library import approximate_ok, bounds, build_one, check_rebuild  # noqa: E402
 from fusion2solidcraft.scorecard import compare, edit_test, score, survives  # noqa: E402
 from fusion2solidcraft.solidcraft import find_cli  # noqa: E402
+from fusion2solidcraft.translate import Skip, fit_text, measure_letters  # noqa: E402
 
 CLI = find_cli()
 
@@ -212,6 +213,132 @@ def stale_file_check(failures):
         failures.append(("LibraryGate", "leftover file reported as " + route))
 
 
+def emboss_and_shell_check(failures):
+    """Text sunk into and raised from a face, a shell that grows outward, and a text parameter."""
+    letters = [(0, 0), (6, 0), (6, 2), (2, 2), (2, 8), (0, 8)]   # an L: area 24
+    outline = [[[a[0] + 5, a[1] + 5, 0], [b[0] + 5, b[1] + 5, 0]]
+               for a, b in zip(letters, letters[1:] + letters[:1])]
+    face = sketch_rect(1, 1, "Sketch2")
+    face.update(curves=[], plane={"name": "Face", "kind": "BRepFace"},
+                transform=[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1.0, 0, 0, 0, 1])
+    for label, depth, volume in (("emboss into a face", -1.0, 30 * 20 * 10 - l_area()),
+                                 ("emboss out of a face", 1.0, 30 * 20 * 10 + l_area())):
+        doc = design("Emboss", [], [
+            {"index": 0, "name": "Sketch1", "entity": "Sketch", "sketch": sketch_rect(30, 20)},
+            {"index": 1, "name": "Extrude1", "entity": "ExtrudeFeature", "operation": "3",
+             "distance": {"expression": "10 mm"},
+             "profiles": [{"sketch": "Sketch1", "centroid_model": [15, 10, 0], "area_mm2": 600}]},
+            {"index": 2, "name": "Sketch2", "entity": "Sketch", "sketch": face},
+            {"index": 3, "name": "Emboss1", "entity": "EmbossFeature",
+             "depth": {"expression": "{} mm".format(depth), "value_mm": depth},
+             "face_points": [[1, 1, 10]],
+             "bodies_after": [{"name": "Body1", "bbox": [[0, 0, 0], [30, 20, 10]]}],
+             "profiles_unmapped": [{"type": "SketchText",
+                                    "bbox_model": [[5, 5, 0], [11, 13, 0]],
+                                    "text": {"sketch": "Sketch2", "words": "L",
+                                             "font": "Liberation Sans", "height_mm": 8.0,
+                                             "outline": outline}}]}])
+        check_translation(failures, label, doc, volume)
+
+    doc = design("OutwardShell",
+                 [{"name": "label", "expression": "'GP'", "unit": "Text"}], [
+        {"index": 0, "name": "Sketch1", "entity": "Sketch", "sketch": sketch_rect(30, 20)},
+        {"index": 1, "name": "Extrude1", "entity": "ExtrudeFeature", "operation": "3",
+         "distance": {"expression": "10 mm"},
+         "profiles": [{"sketch": "Sketch1", "centroid_model": [15, 10, 0], "area_mm2": 600}]},
+        {"index": 2, "name": "Shell1", "entity": "ShellFeature",
+         "thickness_outside": {"expression": "2 mm", "value_mm": 2.0}}])
+    check_translation(failures, "outward shell", doc, 34 * 24 * 14 - 30 * 20 * 10)
+
+
+def l_area(width=6.0, height=8.0):
+    """The area of an "L" fitted into a box: what the substitute-proof cases must build."""
+    trial = {"text": "L", "font": "Liberation Sans", "height": 8.0, "at": [0, 0]}
+    lo, hi, area = measure_letters(CLI, [{"command": "sketch.text", "params": trial}])
+    scale = height / (hi[1] - lo[1])
+    return area * scale * scale
+
+
+def built_letters_check(failures):
+    """A text extrude is sized and aimed by the bodies it made, whatever the text reports."""
+    k = 0.6   # the reported letters are a substitute's: too small
+
+    def doc(built_x):
+        """"L" extruded 2 mm, built 2 mm down from XY against the sketch normal, then a slab."""
+        outline = [[p, q] for p, q in zip(
+            *[[[5 + a * k, 5 + b * k, 0] for a, b in
+               [(0, 0), (6, 0), (6, 2), (2, 2), (2, 8), (0, 8)]][i:] for i in (0, 1)])]
+        outline.append([outline[-1][1], outline[0][0]])
+        text = {"index": 1, "name": "Extrude1", "entity": "ExtrudeFeature", "operation": "3",
+                "distance": {"expression": "2 mm", "value_mm": 2.0},
+                "bodies_after": [{"name": "Body1", "bbox": [[5, 5, -2], [built_x, 13, 0]]}],
+                "profiles_unmapped": [{"type": "SketchText",
+                                       "bbox_model": [[5, 5, 0], [8.6, 9.8, 0]],
+                                       "text": {"sketch": "Sketch1", "words": "L",
+                                                "font": "Liberation Sans", "height_mm": 8.0,
+                                                "outline": outline}}]}
+        base = sketch_rect(1, 1)
+        base.update(curves=[])
+        return design("Letters", [], [
+            {"index": 0, "name": "Sketch1", "entity": "Sketch", "sketch": base}, text,
+            {"index": 2, "name": "Sketch2", "entity": "Sketch",
+             "sketch": sketch_rect(30, 20, "Sketch2")},
+            {"index": 3, "name": "Extrude2", "entity": "ExtrudeFeature", "operation": "0",
+             "distance": {"expression": "2 mm"},
+             "profiles": [{"sketch": "Sketch2", "centroid_model": [15, 10, 0], "area_mm2": 600}]}])
+
+    lo, hi, _a = measure_letters(CLI, [{"command": "sketch.text", "params": {
+        "text": "L", "font": "Liberation Sans", "height": 8.0, "at": [0, 0]}}])
+    width = 8.0 * (hi[0] - lo[0]) / (hi[1] - lo[1])
+    # slab above and letters below only add up if the letters went down, at the built size
+    check_translation(failures, "text sized by built body", doc(5 + width), 1200 + 2 * l_area())
+
+
+def check_translation(failures, label, doc, volume):
+    with tempfile.TemporaryDirectory() as work:
+        tl, out = os.path.join(work, "t.timeline.json"), os.path.join(work, "out.json")
+        with open(tl, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+        run([sys.executable, "-m", "fusion2solidcraft", "translate", tl, "-o", out])
+        got = shape_of(out)
+    ok = bool(got) and abs(got[0][0] - volume) / volume <= TOL
+    print("  {:<28} {:<11} {}".format(label, "", "pass" if ok else "FAIL"))
+    if not ok:
+        failures.append((label, "volume {} not {}".format(got and got[0][0], volume)))
+
+
+def font_fallback_check(failures):
+    """A missing face or font still gives editable words, and says what was swapped."""
+    for label, font, style, said in (
+            ("missing bold face", "Arial Black", 1, "regular used"),
+            ("missing font", "No Such Font", 0, "Arial used")):
+        t = {"words": "L", "font": font, "style": style, "height_mm": 8.0, "box": [[0, 0], [5, 8]]}
+        try:
+            params, warnings, _v = fit_text(CLI, t)
+        except Skip as e:
+            params, warnings = {}, [str(e)]
+        ok = params.get("text") == "L" and any(said in w for w in warnings)
+        print("  {:<28} {:<11} {}".format(label, "", "pass" if ok else "FAIL"))
+        if not ok:
+            failures.append(("SketchText", "{}: {} {}".format(label, params, warnings)))
+
+
+def approximate_route_check(failures):
+    """Approximate text may differ in volume, but not lose bodies, letters or size."""
+    def shape(volume, bodies=1, top=10):
+        return {"body_count": bodies, "total": {"volume_mm3": volume},
+                "bodies": [{"bbox": {"min": [0, 0, 0], "max": [10, 10, top]}}]}
+
+    for label, got, want in (("lighter letters", shape(960), True),
+                             ("text missing", shape(900), False),
+                             ("letters came loose", shape(960, 2), False),
+                             ("wrong size", shape(960, 1, 12), False)):
+        have = approximate_ok(got, shape(1000), 1000, 100)
+        print("  {:<28} {:<11} {}".format(label, "", "pass" if have == want else "FAIL"))
+        if have != want:
+            failures.append(("Approximate", label))
+
+
 def component_text_check(failures):
     """The component rebuilder shares the extrude, so it must draw texts too."""
     outline = [[[0, 0, 0], [5, 0, 0]], [[5, 0, 0], [5, 8, 0]], [[5, 8, 0], [0, 8, 0]],
@@ -226,7 +353,7 @@ def component_text_check(failures):
     try:
         cmds = builder.candidates(step)[0]
         ok = not any("_fusion_text" in c["params"] for c in cmds) and \
-            sum(c["command"] == "sketch.line" for c in cmds) == 4
+            any(c["command"] == "sketch.text" for c in cmds)
     except Exception as e:  # noqa: BLE001 - any failure is the test failing
         ok, cmds = False, repr(e)
     print("  {:<28} {:<11} {}".format("component rebuilder text", "", "pass" if ok else "FAIL"))
@@ -340,10 +467,10 @@ def shape_of(path):
 
 
 def text_check(failures):
-    """Sketch text must come back the same size, in the same place and the same way up: as
-    editable words where they match Fusion's outline, else as the outline."""
+    """Sketch text must come back as editable words, the same size, place and way up; where it
+    cannot be exact it must say so."""
     print("\nsketch text check")
-    for label, angle, mirrored, font, editable in (
+    for label, angle, mirrored, font, exact in (
             ("FL upright", 0, False, "Liberation Sans", True),
             ("FL at 90 degrees", 90, False, "Liberation Sans", True),
             ("FL at 180 degrees", 180, False, "Liberation Sans", True),
@@ -396,13 +523,15 @@ def text_check(failures):
             got = shape_of(out)
             with open(out, encoding="utf-8") as fh:
                 as_words = any(c["command"] == "sketch.text" for c in json.load(fh)["commands"])
-        ok = bool(got) and abs(got[0][0] - want[0][0]) / want[0][0] <= TOL and all(
+            with open(out.replace(".json", ".coverage.json"), encoding="utf-8") as fh:
+                warned = any(s.get("text_approximated") for s in json.load(fh)["steps"])
+        same = bool(got) and abs(got[0][0] - want[0][0]) / want[0][0] <= TOL and all(
             abs(a - b) <= 0.05 for a, b in zip(got[1] + got[2], want[1] + want[2]))
-        ok = ok and as_words == editable
-        print("  {:<28} {:<11} {}".format(label, "words" if as_words else "outline",
+        ok = bool(got) and as_words and warned != exact and (same or not exact)
+        print("  {:<28} {:<11} {}".format(label, "warned" if warned else "exact",
                                           "pass" if ok else "FAIL"))
         if not ok:
-            failures.append(("SketchText", "{}: {} not {}".format(label, got, want)))
+            failures.append(("SketchText", "{}: {} not {}, warned {}".format(label, got, want, warned)))
 
 
 def case_constrained_sketch():
@@ -524,6 +653,10 @@ def main():
     scorecard_check(failures)
     text_check(failures)
     component_text_check(failures)
+    emboss_and_shell_check(failures)
+    built_letters_check(failures)
+    approximate_route_check(failures)
+    font_fallback_check(failures)
     keep_edits_check(failures)
     edit_test_check(failures)
 
